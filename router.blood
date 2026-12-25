@@ -146,6 +146,8 @@ pub struct RouterNode {
     pub dirty_compile: bool
     /// `true` when `PortBus` endpoints need registration/sync.
     pub ports_registered: bool
+    /// `true` once server-side camo imitation and blast resistance match compiled upgrades.
+    pub overrides_applied: bool
     /// `true` while `execute_router_modules` is running (prevents pulse recursion).
     pub executing: bool
     /// Monotonic revision bumped on any GUI-visible change.
@@ -204,6 +206,7 @@ pub fn RouterNode.new(pos: DimPos, facing: u8) -> RouterNode {
         last_comparator: 255u8,
         dirty_compile: true,
         ports_registered: false,
+        overrides_applied: false,
         executing: false,
         rev: 1u64,
     }
@@ -276,6 +279,7 @@ priv fn push_unique_uuid(mut xs: Vec<Uuid128>, u: Uuid128) {
 /// Recompiles upgrades and module flags on `r`. Returns `(camo_changed, state_changed)`.
 pub fn router_compile(mut r: RouterNode, ids: IdCache, cfg: MrConfig, global_tick: u64) -> (bool, bool) {
     let prev_camo: str = r.camo_state.clone()
+    let prev_blast: bool = r.blast_count > 0i32
     let prev_vis: bool = r.visual_active()
     let prev_emit: bool = r.can_emit
 
@@ -366,6 +370,9 @@ pub fn router_compile(mut r: RouterNode, ids: IdCache, cfg: MrConfig, global_tic
     r.dirty_compile = false
     r.rev += 1u64
     let camo_changed: bool = r.camo_state != prev_camo
+    if camo_changed || (r.blast_count > 0i32) != prev_blast {
+        r.overrides_applied = false
+    }
     let state_changed: bool = r.visual_active() != prev_vis || r.can_emit != prev_emit
     (camo_changed, state_changed)
 }
@@ -517,6 +524,12 @@ pub struct MrWorld {
     pub routers: Map<DimPos, RouterNode>
     /// Placed Extruder Mk2 Template Frames indexed by `DimPos`.
     pub frames: Map<DimPos, TemplateFrameNode>
+    /// Session-scoped Activator item blacklist populated on `SYNTH_STATUS_THREW` (not saved).
+    pub act_item_blacklist: Set<u64>
+    /// Session-scoped Activator block blacklist populated on `SYNTH_STATUS_THREW` (not saved).
+    pub act_block_blacklist: Set<u64>
+    /// Retry queue for drops whose `drop_item_ex` failed during a non-cancellable committed break.
+    pub pending_drops: Vec<(DimPos, SavedStack)>
     /// Monotonic global server tick counter (used by Sync Upgrade).
     pub global_tick: u64
     /// `true` when unsaved mutations exist.
@@ -528,6 +541,9 @@ pub fn MrWorld.new() -> MrWorld {
     MrWorld {
         routers: Map.new<DimPos, RouterNode>(),
         frames: Map.new<DimPos, TemplateFrameNode>(),
+        act_item_blacklist: Set.new<u64>(),
+        act_block_blacklist: Set.new<u64>(),
+        pending_drops: Vec.new<(DimPos, SavedStack)>(),
         global_tick: 0u64,
         dirty: false,
     }

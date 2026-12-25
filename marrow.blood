@@ -5,7 +5,7 @@ Mod {
     name: "Modular Routers (Unofficial Marrow Port)"
     version: "0.0.1"
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     license: "MIT"
     description: "Flexible item, fluid, and energy routing with one Modular Router block, 22 pluggable modules, 9 upgrades, 11 augments, and 5 smart filters. Unofficial Marrow port of desht/ModularRouters (26.4.1.1)."
@@ -26,6 +26,7 @@ Mod {
     ]
     has_config_screen: true
     update_checker: true
+    include_c_tags: true
     namespaces: ["modularrouters"]
     caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
     hooks: [

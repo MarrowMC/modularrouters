@@ -1,7 +1,7 @@
 {
   "version": 1,
   "id": "01_full_gameplay_720p",
-  "title": "Modular Routers: Full Working-Slice Gameplay, GUIs, Beams, Camo, Extruder Mk2, Audio & Reload (1280x720)",
+  "title": "Modular Routers: Core Gameplay, GUIs, Beams, Camo, Extruder Mk2, Audio & Reload (1280x720)",
   "description": "Exercises 4-way router states, recipes, target binding + X-ray highlight, Router/Module/Regex/Distributor/Extruder2 GUIs, C keybind + Back, live Puller+Sender2 item beam transfer, Camouflage mimic + highlight, Extruder Mk2 template_frame bridge, Escape carried-stack refund, Detector + Flinger + audio, and save/quit/relaunch persistence.",
   "mods": [
     "modularrouters"

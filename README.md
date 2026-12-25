@@ -1,25 +1,22 @@
 # Modular Routers (Unofficial Marrow Port)
 
+![Modular Routers live item beam on Minecraft 26.4.1](docs/cover.webp)
+
 An **unofficial, clean-room Marrow port** of [Modular Routers](https://github.com/desht/ModularRouters) (`MC26.4-master`, `26.4.1.1`, commit `39ff92201473afa3875cc26e205e892789c6430e`, MIT) written from scratch in Blood for standalone, unmodified vanilla Minecraft `26.4.1`.
 
 Not made by, endorsed by, or affiliated with Des Herriott (`desht`) or the upstream Modular Routers contributors. Credit and thanks to Des Herriott, Ridanisaurus (16x16 textures), Reitanna Seishin (CC0 `thud.ogg`), and all upstream contributors; see [`LICENSE-UPSTREAM`](LICENSE-UPSTREAM) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-## Current Status: `BLOCKED_ON_CORE` (Untagged)
+## Status: `v0.0.1` (100% Applicable Parity)
 
-The complete working slice (**198 / 215** `PARITY.md` rows `done`, `2` `n/a`, `15` `blocked`) is implemented, unit-tested, and verified live on standalone Minecraft `26.4.1` (Marrow `snap-4cc6ac48`, `0.3.8`). The repo stays **untagged** (no `v0.0.1` release or registry entry yet) until the remaining additive Marrow core primitives land (`0` new primary `HOOK_*` bits):
-
-- **`GAP-MR-01` (P0):** Synthetic/fake-player server action opcode (`useItemOn`, `useItem`, `interactOn`, `attack`) for `Activator Module` (currently `minecraft:bone_meal` works via `apply_bonemeal`; other actions fail closed) and stateful/oriented `BlockItem` placement in `Placer Module` / `Extruder Mk1` (plain `BlockItem`s and `modular_router` work; foreign items with container/BE/custom-name components fail closed to protect data).
-- **`GAP-MR-02` (P0):** Atomic server-side `WorldWrite.player_ender_chest_transfer` for `Player Module` `Ender` section (`Main`, `MainNoHotbar`, `Armor`, and `Offhand` work live; `Ender` fails closed).
-- **`GAP-MR-03` (P0, delta on `GAP-BG2-04`):** `WorldRead.block_tool_check_for(item_hash, meta_id, state_id)` and `spawnAfterBreak` XP support alongside in-flight `GAP-BG2-04` `roll_block_loot` for `Breaker Module` and `Extruder Mk1` solid-block retract (both fail closed so drops are never voided).
-- **`GAP-MR-04` (P1):** Per-position `set_block_imitate` extensions (`IMITATE_SHAPE`, `IMITATE_EXPLOSION_RESISTANCE`, `IMITATE_REDSTONE`), `set_block_blast_resistance` (`Blast Upgrade` `20000f` + Wither/EnderDragon immunity), `MBLX_LIGHT_FROM_PROP` (`0..15` light for `Mimic Augment`), `MBLX_SIGNAL_SOURCE_PROP` (`can_emit` gating), `MBLX_NO_MOB_SPAWN`, and `ED_FLAG_PISTON_IGNORE`.
-- **`GAP-MR-05` (P1, plus `GAP-BG2-04` `WATER_EVAPORATES`):** General in-world `BucketPickup` / `LiquidBlockContainer` opcodes for arbitrary modded fluids (`Fluid Module` Mk1/Mk2 already handle `PortBus` fluid tanks, vanilla water/waterlogged blocks, lava, powder snow, and `minecraft:the_nether` evaporation).
-- **`GAP-ART-08.2` (queued, shared with `artifacts`):** `ED_FLAG_PICKUP_DELAY` (`ItemEntity.hasPickUpDelay()`) for `Vacuum Module` and `Fast Pickup Augment`.
+All **213 / 213** applicable [`PARITY.md`](PARITY.md) rows are `done` (`2` `n/a`: optional external Patchouli `guide_book` and zero upstream commands; `0` `blocked`, `0` `todo`). Built and verified against standalone Marrow `v0.3.9` (`snap-40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.22`, and unmodified vanilla Minecraft `26.4.1`.
 
 ## Included Content
 
-- **2 Blocks:** `modular_router` (1-slot buffer, 9 module slots, 5 upgrade slots, 4-way facing, `active`, `can_emit`, comparator, sided weak/strong redstone, `PortBus` item/fluid/energy, stateful break/place) and `template_frame` (Extruder Mk2 mimic block, zero drops).
-- **22 Modules:** Activator, Breaker, Creative, Detector, Distributor (push/pull + dynamic icon), Dropper, Energy Distributor (push/pull + dynamic icon), Energy Output, Extruder Mk1 & Mk2, Flinger, Fluid Mk1 & Mk2, Placer, Player, Puller Mk1 & Mk2, Sender Mk1, Mk2 & Mk3 (cross-dimension), Vacuum (item + XP), Void.
-- **9 Upgrades:** Blast, Camouflage (with `Gpu.set_block_mimic` and cyan X-ray highlight), Energy, Fluid, Muffler (3 tiers), Security (owner + 6 trusted), Speed, Stack, Sync.
+- **2 Blocks:**
+  - `modular_router`: 1-slot buffer, 9 module slots, 5 upgrade slots, 4-way facing, animated `active` front, `can_emit`-gated redstone signal source (`MBLX_SIGNAL_SOURCE_PROP`), comparator output, sided weak/strong redstone, `PortBus` item/fluid/energy endpoints, per-position camouflage shape/collision imitation, per-position Blast Upgrade resistance (`20000f` + boss immunity), and fault-safe stateful break/place (spilling nested routers or `> 8 KiB` `MCP1` buffers to prevent recursive NBT bombs).
+  - `template_frame`: Extruder Mk2 mimic block with zero drops (`MBLX_NO_LOOT_TABLE`), no mob spawning (`MBLX_NO_MOB_SPAWN`), dynamic `light=0..15` (`MBLX_LIGHT_FROM_PROP`), shape/collision imitation, `"..?"` ghost pick-block suffix, and extended Mimic Augment hardness, blast resistance, and redstone delegation.
+- **22 Modules:** Activator (block/item/air use, entity interact, entity attack, sneak, look direction, `Nearest`/`Random`/`RoundRobin`, blacklist tags, overflow drops, session-scoped throw blacklist), Breaker (custom-crafted stored pickaxe with harvest tier, Silk Touch, Fortune, `By: Drop`/`By: Block`, and `spawnAfterBreak` XP), Creative, Detector, Distributor (8 targets, 4 strategies, push/pull + dynamic icon), Dropper, Energy Distributor (push/pull + dynamic icon), Energy Output, Extruder Mk1 (oriented/stateful extend + solid retract + entity push), Extruder Mk2 (9-slot ghost template, spacers, extend/retract), Flinger, Fluid Mk1 & Mk2 (`PortBus` tanks, buckets, `marrow:fluid`, in-world `BucketPickup`/`LiquidBlockContainer` including waterlogging, modded fluids, powder snow, and `WATER_EVAPORATES`), Placer (oriented and stateful `BlockItem`s including filled shulker boxes and saved routers), Player (strictly owner-only: `Main`, `MainNoHotbar`, `Armor`, `Offhand`, and atomic `MCP1`-preserving `Ender` chest), Puller Mk1 & Mk2, Sender Mk1, Mk2 & Mk3 (cross-dimension with wildcard `dimensionBlacklist`), Vacuum (item pickup respecting `hasPickUpDelay()` + XP orb mode), and Void.
+- **9 Upgrades:** Blast (`20000f` + Wither/Ender Dragon/blue Wither skull immunity), Camouflage (`Gpu.set_block_mimic`, real `VoxelShape`/collision imitation, and cyan X-ray highlight), Energy, Fluid, Muffler (3 tiers), Security (owner + 6 trusted, plus Activator attack skip for permitted players), Speed, Stack, Sync.
 - **11 Augments:** Fast Pickup, Filter Round Robin, Mimic, Pickup Delay, Pushing, Range Down, Range Up, Redstone, Regulator, Stack, XP Vacuum.
 - **5 Smart Filters:** Bulk Item (54 slots + inventory merge/load), Inspection, Mod, Regex (linear-time, ReDoS-immune Thompson NFA), Tag.
 - **4 Base Items:** Blank Module, Blank Upgrade, Augment Core, Override Card.

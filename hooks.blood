@@ -7,6 +7,7 @@ namespace modularrouters
 priv const HK_EV_SNEAKING: u32 = 1u32 << 0u32
 priv const HK_EV_OFFHAND: u32 = 1u32 << 1u32
 priv const HK_EV_CREATIVE: u32 = 1u32 << 2u32
+priv const HK_EV_COMMITTED: u32 = 1u32 << 3u32
 
 priv const KEY_ESCAPE: u32 = 256u32
 priv const KEY_E: u32 = 69u32
@@ -178,6 +179,26 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let ids: IdCache = sl[0u64].ids
     sl[0u64].server.world.global_tick += 1u64
 
+    if !sl[0u64].server.world.pending_drops.is_empty() {
+        let rem_drops: Vec<(DimPos, SavedStack)> = Vec.new<(DimPos, SavedStack)>()
+        let pdi: u64 = 0u64
+        while pdi < sl[0u64].server.world.pending_drops.len() {
+            let (pdp, pdst0): (DimPos, SavedStack) = (
+                sl[0u64].server.world.pending_drops[pdi].0,
+                sl[0u64].server.world.pending_drops[pdi].1.clone_stack(),
+            )
+            let pdst: SavedStack = pdst0
+            let sh: marrow.StackHandle = saved_to_live(mut pdst)
+            let dp: marrow.Vec3d = marrow.Vec3d { x: pdp.x.to_f64() + 0.5f64, y: pdp.y.to_f64() + 0.5f64, z: pdp.z.to_f64() + 0.5f64 }
+            let zv: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.08f64, z: 0.0f64 }
+            if stack_meta_id(sh) == marrow.META_ID_INVALID || !marrow.WorldWrite.drop_item_ex(pdp.dim, dp, zv, sh, 10i32) {
+                rem_drops.push((pdp, move pdst))
+            }
+            pdi += 1u64
+        }
+        sl[0u64].server.world.pending_drops = rem_drops
+    }
+
     if sl[0u64].server.needs_world_rebind {
         sl[0u64].server.needs_world_rebind = false
         let fk: [DimPos] = sl[0u64].server.world.frames.keys_view()
@@ -188,6 +209,15 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         while fj < fc.len() {
             hk_rebind_frame(mut sl[0u64], fc[fj])
             fj += 1u64
+        }
+        let rbk: [DimPos] = sl[0u64].server.world.routers.keys_view()
+        let rbc: Vec<DimPos> = Vec.with_capacity<DimPos>(rbk.len())
+        let rbi: u64 = 0u64
+        while rbi < rbk.len() { rbc.push(rbk[rbi]); rbi += 1u64 }
+        let rbj: u64 = 0u64
+        while rbj < rbc.len() {
+            hk_rebind_router(mut sl[0u64], ids, rbc[rbj])
+            rbj += 1u64
         }
     }
 
@@ -252,6 +282,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, sl[0u64].server.cfg, sl[0u64].server.world.global_tick)
     router_register_ports(pos)
     r.ports_registered = true
+    apply_router_overrides(mut sl[0u64].reg, mut r)
     if st_ch { router_sync_blockstate(mut sl[0u64].reg, r) }
     router_sync_comparator(mut r)
     let camo_str: str = r.camo_state.clone()
@@ -307,40 +338,76 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
         }
     }
 
-    close_sessions_for_router(mut sl[0u64].server, pos)
-    router_unregister_ports(pos)
-    marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, [0u8; 6], [0u8; 6])
-    marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
-
-    let creative: bool = (ev.flags & HK_EV_CREATIVE) != 0u32
+    let committed: bool = (ev.flags & HK_EV_COMMITTED) != 0u32
+    let cancellable: bool = !committed && ev.player_id != 0u32
+    let had_camo: bool = false
     if sl[0u64].server.world.routers.remove(pos) is .Some(r) {
-        let had_camo: bool = !r.camo_state.is_empty()
+        had_camo = !r.camo_state.is_empty()
         let (sd, spill): (SavedRouterData, SavedStack) = router_to_saved_drop(r, ids)
         let dp: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
         let zv: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.08f64, z: 0.0f64 }
-        marrow.Core.suppress_vanilla_drops()
-        // Drop stateful router item in Survival (and in Creative when non-empty so configured routers aren't lost).
-        if !creative || !sd.is_empty_default() {
-            let drop_r: SavedStack = SavedStack.plain(ids.router, 1i32)
-            if !sd.is_empty_default() {
-                let enc: Vec<u8> = encode_saved_router(sd)
-                if mcp1_set_key(drop_r.mcp1.view_of(), COMP_KEY_ROUTER, .Some(enc.view_of())) is .Some(nb) {
-                    drop_r.mcp1 = nb
-                }
-            }
-            let _ = marrow.WorldWrite.drop_item_ex(pos.dim, dp, zv, saved_to_live(mut drop_r), 10i32)
-        }
+        // Emit drops BEFORE cleanup writes so they never lose command-ring headroom.
+        // Plain, empty routers keep vanilla's loot table drop (0 ring records, 1 in Survival, 0 in Creative).
         if !spill.is_empty() {
             let sp: SavedStack = spill
-            let _ = marrow.WorldWrite.drop_item_ex(pos.dim, dp, zv, saved_to_live(mut sp), 10i32)
+            let sp_sh: marrow.StackHandle = saved_to_live(mut sp)
+            let ok_sp: bool = stack_meta_id(sp_sh) != marrow.META_ID_INVALID
+                && marrow.WorldWrite.drop_item_ex(pos.dim, dp, zv, sp_sh, 10i32)
+            if !ok_sp {
+                if cancellable {
+                    marrow.Core.cancel_event()
+                    let _ = sl[0u64].server.world.routers.insert(pos, move r)
+                    marrow.state_release<std.Box<LiveState>>(move lease)
+                    return
+                }
+                sl[0u64].server.world.pending_drops.push((pos, move sp))
+            } else {
+                // Committed in world; clear buffer so a later cancel cannot duplicate it.
+                r.buffer = SavedStack.empty()
+                sl[0u64].server.world.dirty = true
+            }
         }
-        if had_camo {
-            let me: Vec<MimicEntry> = Vec.new<MimicEntry>()
-            me.push(MimicEntry { pos: pos, state_name: "", is_router: true })
-            broadcast_mimics(me, false)
+        if !sd.is_empty_default() {
+            let drop_r: SavedStack = SavedStack.plain(ids.router, 1i32)
+            let enc: Vec<u8> = encode_saved_router(sd)
+            let enc_ok: bool = match mcp1_set_key(drop_r.mcp1.view_of(), COMP_KEY_ROUTER, .Some(enc.view_of())) {
+                .Some(nb) => { drop_r.mcp1 = nb; true },
+                .None => false,
+            }
+            let ok_dr: bool = if enc_ok {
+                let dr_sh: marrow.StackHandle = saved_to_live(mut drop_r)
+                stack_meta_id(dr_sh) != marrow.META_ID_INVALID
+                    && marrow.WorldWrite.drop_item_ex(pos.dim, dp, zv, dr_sh, 10i32)
+            } else {
+                false
+            }
+            if !ok_dr {
+                if cancellable {
+                    marrow.Core.cancel_event()
+                    let _ = sl[0u64].server.world.routers.insert(pos, move r)
+                    marrow.state_release<std.Box<LiveState>>(move lease)
+                    return
+                }
+                if enc_ok {
+                    marrow.Core.suppress_vanilla_drops()
+                    sl[0u64].server.world.pending_drops.push((pos, move drop_r))
+                }
+            } else {
+                marrow.Core.suppress_vanilla_drops()
+            }
         }
         sl[0u64].server.world.dirty = true
         marrow.Save.mark_dirty()
+    }
+    close_sessions_for_router(mut sl[0u64].server, pos)
+    router_unregister_ports(pos)
+    clear_router_overrides(pos)
+    marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, [0u8; 6], [0u8; 6])
+    marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
+    if had_camo {
+        let me: Vec<MimicEntry> = Vec.new<MimicEntry>()
+        me.push(MimicEntry { pos: pos, state_name: "", is_router: true })
+        broadcast_mimics(me, false)
     }
     marrow.state_release<std.Box<LiveState>>(move lease)
 }
@@ -1150,6 +1217,16 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.World
 priv fn hk_rebind_frame(mut st: LiveState, pos: DimPos) needs { marrow.WorldRead, marrow.WorldWrite } {
     if st.server.world.frames.get_view(pos) is .Some(tf) {
         apply_frame_imitate(mut st.reg, tf)
+    }
+}
+
+priv fn hk_rebind_router(mut st: LiveState, ids: IdCache, pos: DimPos) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.server.world.routers.remove(pos) is .Some(r) {
+        if r.dirty_compile {
+            let _ = router_compile(mut r, ids, st.server.cfg, st.server.world.global_tick)
+        }
+        apply_router_overrides(mut st.reg, mut r)
+        let _ = st.server.world.routers.insert(pos, move r)
     }
 }
 
