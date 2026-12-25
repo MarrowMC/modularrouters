@@ -1090,6 +1090,8 @@ test "parity_activator_vacuum_blast_camo_and_mimic" {
         let p1_ed: marrow.EntityDetails = marrow.entity_details_empty()
         p1_ed.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_IS_PLAYER
         marrow.sim_set_entity_details(sim, p1_eid, .Some(p1_ed))
+        // From Marrow v0.3.10 on, SimHost entity queries return players by their live handle.
+        marrow.sim_set_entity_details(sim, marrow.player_entity(1u32), .Some(p1_ed))
 
         let ids: IdCache = IdCache.new()
         let cfg: MrConfig = MrConfig.default()
