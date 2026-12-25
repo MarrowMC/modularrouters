@@ -4,21 +4,6 @@ namespace modularrouters
 // I/O (sibling routers, cross-mod `PortBus` endpoints such as `storagedrawers`,
 // and vanilla containers via `storage_transfer_ex`, including cross-dimension
 // `Sender Mk3`), and all 22 module executors.
-//
-// Core-gap fail-closed contract (zero hacks, zero stubs, zero voided items):
-// - `Activator`: `ITEM_OR_BLOCK` executes `minecraft:bone_meal` via `apply_bonemeal`;
-//   all other `useItemOn`/`useItem`/`interactOn`/`attack` fail closed pending `GAP-MR-01`.
-// - `Placer` / `Extruder Mk1` extend: places plain `BlockItem`s (and own `modular_router`
-//   preserving saved state); fails closed on foreign `BlockItem`s carrying container,
-//   block-entity data, or custom-name components pending `GAP-MR-01`.
-// - `Breaker` / `Extruder Mk1` retract: performs all safety/range/border/filter checks,
-//   skips air/fluid on retract, and fails closed on solid block breaking pending
-//   `GAP-BG2-04` (`roll_block_loot`) and `GAP-MR-03` (`block_tool_check_for`).
-// - `Player` `Section.Ender`: fails closed pending `GAP-MR-02` (`player_ender_chest_transfer`).
-// - `Vacuum`: `ItemEntity.hasPickUpDelay()` check awaits `GAP-ART-08.2` (`ED_FLAG_PICKUP_DELAY`).
-// - `Fluid`: vanilla water (source & waterlogged), lava, powder snow, and `PortBus`
-//   fluid tanks work live; arbitrary modded `BucketPickup`/`LiquidBlockContainer`
-//   await `GAP-MR-05` and custom-dim `WATER_EVAPORATES` awaits `GAP-BG2-04`.
 
 /// Deterministic xorshift64* PRNG step for `Random` distributor/activator/sync.
 @budget(max_heap_allocs: 0)
@@ -194,7 +179,62 @@ pub fn read_incoming_redstone(pos: DimPos) -> i32 needs { marrow.WorldRead } {
     best.to_i32()
 }
 
-/// Applies server-side `set_block_imitate` (and `redstone_block` signal) for a `TemplateFrameNode`.
+/// Applies server-side camouflage shape imitation and Blast Upgrade resistance for `r`.
+pub fn apply_router_overrides(mut rc: RegistryCache, mut r: RouterNode) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if r.camo_state.is_empty() {
+        let _ = marrow.WorldWrite.set_block_imitate(r.pos.dim, r.pos.x, r.pos.y, r.pos.z, 0u32, 0.0f32, 0u32)
+    } else {
+        let sid: u32 = rc.resolve_state(r.camo_state)
+        if sid != 0u32 {
+            let fl: u32 = marrow.IMITATE_SHAPE | marrow.IMITATE_COLLISION_SHAPE
+            let _ = marrow.WorldWrite.set_block_imitate(r.pos.dim, r.pos.x, r.pos.y, r.pos.z, sid, 0.0f32, fl)
+        } else {
+            let _ = marrow.WorldWrite.set_block_imitate(r.pos.dim, r.pos.x, r.pos.y, r.pos.z, 0u32, 0.0f32, 0u32)
+        }
+    }
+    if r.blast_count > 0i32 {
+        let _ = marrow.WorldWrite.set_block_blast_resistance(
+            r.pos.dim, r.pos.x, r.pos.y, r.pos.z,
+            BLAST_UPGRADE_RESISTANCE, marrow.BLAST_FLAG_NO_ENTITY_DESTROY,
+        )
+    } else {
+        let _ = marrow.WorldWrite.set_block_blast_resistance(
+            r.pos.dim, r.pos.x, r.pos.y, r.pos.z, -1.0f32, 0u32,
+        )
+    }
+    r.overrides_applied = true
+}
+
+/// Clears server-side camouflage shape imitation and Blast Upgrade resistance at `pos`.
+pub fn clear_router_overrides(pos: DimPos) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.set_block_imitate(pos.dim, pos.x, pos.y, pos.z, 0u32, 0.0f32, 0u32)
+    let _ = marrow.WorldWrite.set_block_blast_resistance(pos.dim, pos.x, pos.y, pos.z, -1.0f32, 0u32)
+}
+
+/// Returns the clamped `0..=15` light emission for a `template_frame` mimicking `camo_sid`.
+pub fn frame_light_for_camo(camo_sid: u32, extended_mimic: bool) -> u8 needs { marrow.WorldRead } {
+    if !extended_mimic || camo_sid == 0u32 { return 0u8 }
+    match marrow.WorldRead.block_meta(camo_sid) {
+        .Some(bm) => if bm.light_emission > 15u8 { 15u8 } else { bm.light_emission },
+        .None => 0u8,
+    }
+}
+
+/// Resolves the `modularrouters:template_frame[light=<0..15>]` block-state ID.
+pub fn resolve_frame_state(mut rc: RegistryCache, ids: IdCache, light: u8) -> u32 needs { marrow.WorldRead, marrow.Data } {
+    let lv: u8 = if light > 15u8 { 15u8 } else { light }
+    let s1: u32 = rc.resolve_state("modularrouters:template_frame[light=${lv}]")
+    if s1 != 0u32 { return s1 }
+    let s0: u32 = rc.resolve_state("modularrouters:template_frame")
+    if s0 != 0u32 { return s0 }
+    match marrow.Data.find_def_id(content.TBL_BLOCK.to_u8(), ids.template_frame) {
+        .Some(did) => marrow.mod_block_state(did),
+        .None => 0u32,
+    }
+}
+
+/// Applies server-side `set_block_imitate` (shape, collision, ghost pick-block, and optional
+/// Mimic Augment hardness/blast/redstone) plus `light=0..15` blockstate for a `TemplateFrameNode`.
 pub fn apply_frame_imitate(mut rc: RegistryCache, tf: TemplateFrameNode) needs { marrow.WorldRead, marrow.WorldWrite } {
     if tf.camo_state.is_empty() {
         let _ = marrow.WorldWrite.set_block_imitate(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, 0u32, 0.0f32, 0u32)
@@ -203,14 +243,32 @@ pub fn apply_frame_imitate(mut rc: RegistryCache, tf: TemplateFrameNode) needs {
     }
     let sid: u32 = rc.resolve_state(tf.camo_state)
     if sid != 0u32 {
-        let fl: u32 = marrow.IMITATE_CLONE_ITEM | (if tf.extended_mimic { marrow.IMITATE_DESTROY_PROGRESS } else { 0u32 })
+        let fl: u32 = marrow.IMITATE_CLONE_ITEM
+            | marrow.IMITATE_CLONE_GHOST_SUFFIX
+            | marrow.IMITATE_SHAPE
+            | marrow.IMITATE_COLLISION_SHAPE
+        if tf.extended_mimic {
+            fl |= marrow.IMITATE_DESTROY_PROGRESS
+                | marrow.IMITATE_EXPLOSION_RESISTANCE
+                | marrow.IMITATE_REDSTONE
+        }
         let _ = marrow.WorldWrite.set_block_imitate(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, sid, 0.0f32, fl)
+        if is_pos_loaded(tf.pos) {
+            let lv: u8 = frame_light_for_camo(sid, tf.extended_mimic)
+            let want_tf: u32 = rc.resolve_state("modularrouters:template_frame[light=${lv}]")
+            if want_tf != 0u32 {
+                let cur: u32 = marrow.WorldRead.get_block(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z)
+                if cur != want_tf && cur != 0u32 && cur != marrow.BLOCK_UNLOADED
+                    && state_base_id(read_block_state_name(cur)) == "modularrouters:template_frame" {
+                    let _ = marrow.WorldWrite.set_block_flags(
+                        tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, want_tf,
+                        marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS,
+                    )
+                }
+            }
+        }
     }
-    if tf.extended_mimic && state_base_id(tf.camo_state) == "minecraft:redstone_block" {
-        marrow.WorldWrite.redstone_set_sided(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, [15u8; 6], [0u8; 6])
-    } else {
-        marrow.WorldWrite.redstone_set_sided(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, [0u8; 6], [0u8; 6])
-    }
+    marrow.WorldWrite.redstone_set_sided(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, [0u8; 6], [0u8; 6])
 }
 
 // ---------------------------------------------------------------------------
@@ -761,6 +819,130 @@ pub fn extruder_should_extend(rs: RedstoneMode, power: i32) -> bool {
     }
 }
 
+/// Converts a canonical `DIR_*` facing into a Minecraft yaw angle in degrees.
+@budget(max_heap_allocs: 0)
+pub fn yaw_from_facing(dir: u8) -> f32 {
+    if dir == DIR_NORTH { 180.0f32 }
+    else if dir == DIR_WEST { 90.0f32 }
+    else if dir == DIR_EAST { -90.0f32 }
+    else { 0.0f32 }
+}
+
+/// Deterministic zero-allocation `atan2(y, x)` in degrees (`[-180, 180]`, error `< 0.01` deg).
+@budget(max_heap_allocs: 0)
+pub fn atan2_deg(y: f64, x: f64) -> f64 {
+    if x == 0.0f64 && y == 0.0f64 { return 0.0f64 }
+    let ax: f64 = if x < 0.0f64 { -x } else { x }
+    let ay: f64 = if y < 0.0f64 { -y } else { y }
+    let swap: bool = ay > ax
+    let z: f64 = if swap { ax / ay } else { ay / ax }
+    let z2: f64 = z * z
+    // Minimax polynomial for atan(z) on [0, 1] in radians (max error ~2e-5 rad).
+    let a: f64 = z * (0.99997726f64 + z2 * (-0.33262347f64 + z2 * (0.19354346f64 + z2 * (-0.11643287f64 + z2 * (0.05265332f64 - z2 * 0.01172120f64)))))
+    let deg: f64 = a * 57.29577951308232f64
+    if swap { deg = 90.0f64 - deg }
+    if x < 0.0f64 { deg = 180.0f64 - deg }
+    if y < 0.0f64 { -deg } else { deg }
+}
+
+/// Returns `true` for operator-only vanilla blocks rejected by synthetic-player actions and breakers.
+priv fn is_operator_only_block_id(base: str) -> bool {
+    base == "minecraft:command_block"
+        || base == "minecraft:repeating_command_block"
+        || base == "minecraft:chain_command_block"
+        || base == "minecraft:structure_block"
+        || base == "minecraft:jigsaw"
+        || base == "minecraft:test_block"
+        || base == "minecraft:test_instance_block"
+        || base == "minecraft:spawner"
+        || base == "minecraft:trial_spawner"
+}
+
+/// Returns `true` when `pos` is inside valid build height/world bounds and loaded.
+priv fn is_pos_in_bounds_for_synth(pos: DimPos, sample_sid: u32) -> bool needs { marrow.WorldRead } {
+    if pos.y < -2048i32 || pos.y > 2048i32 { return false }
+    if pos.x <= -30_000_000i32 || pos.x >= 30_000_000i32 || pos.z <= -30_000_000i32 || pos.z >= 30_000_000i32 {
+        return false
+    }
+    if sample_sid != 0u32 && sample_sid != marrow.BLOCK_UNLOADED {
+        let chk: u32 = marrow.WorldRead.block_can_survive(pos.dim, pos.x, pos.y, pos.z, sample_sid)
+        if chk != 0u32 && (chk & marrow.BLOCK_CHECK_IN_BOUNDS) == 0u32 { return false }
+    }
+    true
+}
+
+/// Drops a `StackHandle` at the center of `pos` with standard 10-tick pickup delay (never voids).
+priv fn drop_stack_at_block(pos: DimPos, sh: marrow.StackHandle) needs { marrow.WorldWrite } {
+    if marrow.stack_handle_is_empty(sh) { return }
+    let dp: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+    let zv: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.05f64, z: 0.0f64 }
+    let _ = marrow.WorldWrite.drop_item_ex(pos.dim, dp, zv, sh, 10i32)
+}
+
+/// Inserts `st` into `r.buffer` and drops any excess at the center of `drop_pos`.
+priv fn insert_or_drop(mut r: RouterNode, drop_pos: DimPos, st: SavedStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.is_empty() { return }
+    let live_chk: SavedStack = st.clone_stack()
+    let sh: marrow.StackHandle = saved_to_live(mut live_chk)
+    let ms: i32 = query_max_stack(live_chk.item_hash, stack_meta_id(sh))
+    let ins: i32 = router_buffer_insert(mut r, live_chk, ms, false)
+    if ins < live_chk.count {
+        let rem: SavedStack = live_chk.with_count(live_chk.count - ins)
+        drop_stack_at_block(drop_pos, saved_to_live(mut rem))
+    }
+}
+
+/// Returns `true` when `state_id` is a pure `LiquidBlock` (not a waterlogged solid or aquatic plant).
+priv fn is_liquid_block(sid: u32, bf: marrow.BlockFacts, sname: str) -> bool needs { marrow.WorldRead } {
+    if (bf.flags & marrow.BLOCK_FLUID_ANY) == 0u32 { return false }
+    let base: str = state_base_id(sname)
+    if base == "minecraft:water" || base == "minecraft:lava" { return true }
+    if sname.contains("waterlogged=") { return false }
+    (bf.flags & marrow.BLOCK_REPLACEABLE) != 0u32 && marrow.WorldRead.block_to_item(sid) == 0u64
+}
+
+/// Reads the horizontal `facing` property of `state_id`, falling back to `fallback`.
+priv fn facing_from_state_or(sid: u32, fallback: u8) -> u8 needs { marrow.WorldRead } {
+    if sid == 0u32 || sid == marrow.BLOCK_UNLOADED { return fallback }
+    let fbuf: [u8; 16] = [0u8; 16]
+    let n: i32 = marrow.WorldRead.block_state_prop(sid, "facing", mut fbuf)
+    if n > 0i32 && n <= 16i32 {
+        let fs: str = try { std.text.from_utf8_slice(fbuf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+        let fd: u8 = dir_from_name(fs)
+        if !fs.is_empty() && fd >= 2u8 && fd <= 5u8 { return fd }
+    }
+    fallback
+}
+
+/// Returns `true` when `uuid` is permitted by `r`'s Security Upgrade (or when unsecured).
+@budget(max_heap_allocs: 0)
+priv fn is_uuid_permitted(r: RouterNode, uuid: Uuid128) -> bool {
+    if !r.has_security { return true }
+    if !uuid_is_set(uuid) { return false }
+    let i: u64 = 0u64
+    while i < r.permitted.len() {
+        if r.permitted[i] == uuid { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when entity type `type_hash` is a member of `entity_type` tag `tag_hash`.
+priv fn entity_type_in_tag(tag_hash: u64, type_hash: u64) -> bool needs { marrow.Data } {
+    if tag_hash == 0u64 || type_hash == 0u64 { return false }
+    if marrow.Data.tag_has(tag_hash, resource.key_from_bits(type_hash)) { return true }
+    let buf: [u64; 64] = [0u64; 64]
+    let n: i64 = marrow.Data.tag_entries(marrow.TAG_KIND_ENTITY_TYPE, tag_hash, mut buf)
+    if n <= 0i64 { return false }
+    let lim: u64 = if n > 64i64 { 64u64 } else { n.to_u64() }
+    let i: u64 = 0u64
+    while i < lim {
+        if buf[i] == type_hash { return true }
+        i += 1u64
+    }
+    false
+}
+
 priv fn try_push_entities(ids: IdCache, cfg: MrConfig, pos: DimPos, dir: u8, pushing_augs: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
     if !cfg.extruder_push_entities { return }
     let (dx, dy, dz): (i32, i32, i32) = dir_step(dir)
@@ -775,65 +957,290 @@ priv fn try_push_entities(ids: IdCache, cfg: MrConfig, pos: DimPos, dir: u8, pus
     let i: u64 = 0u64
     while i < n.to_u64() && i < 32u64 {
         let eid: ai.EntityId = eids[i]
-        if marrow.WorldRead.entity_get(eid) is .Some(info) {
-            if info.type_hash == ids.ent_player {
-                if marrow.WorldRead.entity_uuid(eid) is .Some((hi, lo)) {
-                    let pid: u32 = find_online_player_by_uuid(Uuid128 { hi: hi, lo: lo })
-                    if pid != 0u32 {
-                        let _ = marrow.player_set_velocity(pid, vx, vy, vz)
+        let skip: bool = match marrow.WorldRead.entity_details(eid) {
+            .Some(ed) => (ed.flags & marrow.ED_FLAG_PISTON_IGNORE) != 0u32,
+            .None => false,
+        }
+        if !skip {
+            if marrow.WorldRead.entity_get(eid) is .Some(info) {
+                if info.type_hash == ids.ent_player {
+                    if marrow.WorldRead.entity_uuid(eid) is .Some((hi, lo)) {
+                        let pid: u32 = find_online_player_by_uuid(Uuid128 { hi: hi, lo: lo })
+                        if pid != 0u32 {
+                            let _ = marrow.player_set_velocity(pid, vx, vy, vz)
+                        }
                     }
+                } else {
+                    let _ = marrow.WorldWrite.entity_set_velocity(eid, vx, vy, vz)
                 }
-            } else {
-                let _ = marrow.WorldWrite.entity_set_velocity(eid, vx, vy, vz)
             }
         }
         i += 1u64
     }
 }
 
-/// Attempts to place `to_place` as a block at `pos` facing `dir`.
-/// Returns placed `state_id` (`0` on refusal/failure).
-/// Fails closed on foreign stateful `BlockItem`s (container/BE data/custom name) pending `GAP-MR-01`.
+/// Attempts to place 1 item of `to_place` as a block at `pos` facing `dir` via
+/// `WorldWrite.synthetic_player_act` (`SYNTH_FLAG_BLOCK_ITEM_ONLY`), preserving full `MCP1`
+/// components (filled shulker boxes, renamed chests, BE data) and router-facing orientation.
+/// Returns `(placed_state_id, remainder_stack)` (`0` on refusal/failure).
 priv fn try_place_saved_block(
     mut w: MrWorld,
+    mut rc: RegistryCache,
     ids: IdCache,
+    cfg: MrConfig,
+    router_pos: DimPos,
     owner: OwnerInfo,
     to_place: SavedStack,
     pos: DimPos,
     dir: u8,
-) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
-    if to_place.is_empty() { return 0u32 }
-    let (ok, owner_pid): (bool, u32) = check_router_world_perm(owner, pos)
-    if !ok { return 0u32 }
-    // Protect foreign stateful items (e.g. filled shulker boxes, renamed chests) from losing MCP1.
-    if to_place.has_meta() && to_place.item_hash != ids.router {
-        if marrow.WorldRead.item_details_for(to_place.item_hash, to_place.meta_id) is .Some(det) {
-            let risky: u32 = marrow.ITEM_FLAG_HAS_CONTAINER | marrow.ITEM_FLAG_HAS_BLOCK_ENTITY_DATA
-                | marrow.ITEM_FLAG_HAS_LOOT_TABLE | marrow.ITEM_FLAG_CUSTOM_NAME | marrow.ITEM_FLAG_HAS_OTHER
-            if (det.flags & risky) != 0u32 { return 0u32 }
-        } else if !to_place.mcp1.is_empty() {
-            return 0u32
-        }
+    mut mimics_out: Vec<MimicEntry>,
+) -> (u32, SavedStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if to_place.is_empty() || dir > 5u8 { return (0u32, SavedStack.empty()) }
+    let (ok, _): (bool, u32) = check_router_world_perm(owner, pos)
+    if !ok { return (0u32, SavedStack.empty()) }
+    let cur_sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    if cur_sid == marrow.BLOCK_UNLOADED { return (0u32, SavedStack.empty()) }
+    let cur_bf: marrow.BlockFacts = query_block_facts(cur_sid)
+    // Only place directly at `pos` (never advance `BlockPlaceContext` onto `pos + dir`).
+    if !is_state_air(cur_sid) && (cur_bf.flags & marrow.BLOCK_REPLACEABLE) == 0u32 {
+        return (0u32, SavedStack.empty())
     }
-    let .Some(sid) = marrow.WorldRead.block_placement_state(
-        0u32, pos.dim, pos.x, pos.y, pos.z, dir, 0.5f32, 0.5f32, 0.5f32, to_place.item_hash,
-    ) else { return 0u32 }
-    if !marrow.WorldWrite.place_block_as(owner_pid, pos.dim, pos.x, pos.y, pos.z, sid, to_place.item_hash) {
-        return 0u32
+    if !is_state_air(cur_sid) && is_operator_only_block_id(state_base_id(read_block_state_name(cur_sid))) {
+        return (0u32, SavedStack.empty())
     }
-    // If we placed one of our own Modular Routers, restore its saved data!
+    let router_sid: u32 = marrow.WorldRead.get_block(router_pos.dim, router_pos.x, router_pos.y, router_pos.z)
+    if !is_pos_in_bounds_for_synth(pos, if cur_sid != 0u32 { cur_sid } else { router_sid }) {
+        return (0u32, SavedStack.empty())
+    }
+    let one: SavedStack = to_place.with_count(1i32)
+    let held_sh: marrow.StackHandle = saved_to_live(mut one)
+    if marrow.stack_handle_is_empty(held_sh) || stack_meta_id(held_sh) == marrow.META_ID_INVALID {
+        return (0u32, SavedStack.empty())
+    }
+    let req: marrow.SyntheticActReq = marrow.synthetic_act_req_empty()
+    req.kind = marrow.SYNTH_ACT_USE_ON_BLOCK
+    req.flags = marrow.SYNTH_FLAG_BLOCK_ITEM_ONLY
+    req.dim = pos.dim
+    req.owner_uuid_hi = owner.uuid.hi
+    req.owner_uuid_lo = owner.uuid.lo
+    req.actor_pos = marrow.Vec3d {
+        x: router_pos.x.to_f64() + 0.5f64,
+        y: router_pos.y.to_f64() + 0.5f64,
+        z: router_pos.z.to_f64() + 0.5f64,
+    }
+    req.yaw = yaw_from_facing(dir)
+    req.pitch = if dir == DIR_UP { -90.0f32 } else if dir == DIR_DOWN { 90.0f32 } else { 0.0f32 }
+    req.held = held_sh
+    req.hit_x = pos.x
+    req.hit_y = pos.y
+    req.hit_z = pos.z
+    req.hit_face = dir
+    req.hit_pos = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+    let ov: [marrow.StackHandle; 8] = [marrow.stack_handle_empty(); 8]
+    let res: marrow.SyntheticActResult = marrow.WorldWrite.synthetic_player_act(req, mut ov)
+    let oi: u64 = 0u64
+    while oi < res.overflow_count.to_u64() && oi < 8u64 {
+        drop_stack_at_block(pos, ov[oi])
+        oi += 1u64
+    }
+    if res.status != marrow.SYNTH_STATUS_CONSUMED { return (0u32, SavedStack.empty()) }
+    let sid: u32 = if res.placed_state_id != 0u32 {
+        res.placed_state_id
+    } else {
+        marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    }
+    if sid == 0u32 || sid == marrow.BLOCK_UNLOADED { return (0u32, SavedStack.empty()) }
+    // If we placed one of our own Modular Routers, restore its saved state (on_block_place
+    // skips cleanly while on_server_tick holds the StateLease).
     if to_place.item_hash == ids.router {
-        let rf: u8 = if dir >= 2u8 && dir <= 5u8 { dir_opposite(dir) } else { DIR_NORTH }
+        let fb: u8 = if dir >= 2u8 && dir <= 5u8 { dir_opposite(dir) } else { DIR_NORTH }
+        let rf: u8 = facing_from_state_or(sid, fb)
         let nr: RouterNode = RouterNode.new(pos, rf)
         nr.owner = owner.clone_info()
         if read_router_from_mcp1(to_place.mcp1.view_of()) is .Some(sd) {
             router_apply_saved(mut nr, sd)
         }
+        let (_, st_ch): (bool, bool) = router_compile(mut nr, ids, cfg, w.global_tick)
         router_register_ports(pos)
         nr.ports_registered = true
+        apply_router_overrides(mut rc, mut nr)
+        if st_ch { router_sync_blockstate(mut rc, nr) }
+        router_sync_comparator(mut nr)
+        if !nr.camo_state.is_empty() {
+            mimics_out.push(MimicEntry { pos: pos, state_name: nr.camo_state.clone(), is_router: true })
+        }
         let _ = w.routers.insert(pos, move nr)
         w.dirty = true
     }
+    let rem: SavedStack = if marrow.stack_handle_is_empty(res.main_hand) {
+        SavedStack.empty()
+    } else {
+        saved_from_live(res.main_hand)
+    }
+    (sid, rem)
+}
+
+/// Attempts to break the block at `pos` for `Breaker` or `Extruder Mk1` using `md.pickaxe`
+/// (defaulting to `minecraft:stone_pickaxe`), honoring harvest tier, Silk Touch / Fortune,
+/// `match_by_block` vs drop filtering, buffer-first drop insertion, and `spawnAfterBreak` XP.
+/// Returns the broken `state_id` (`0` when refused or nothing broken).
+priv fn try_break_block(
+    mut w: MrWorld,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    cfg: MrConfig,
+    mut r: RouterNode,
+    mk: ModuleKind,
+    md: ModuleData,
+    pos: DimPos,
+    match_by_block: bool,
+    mut mimics_out: Vec<MimicEntry>,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let (ok, owner_pid): (bool, u32) = check_router_world_perm(r.owner, pos)
+    if !ok { return 0u32 }
+    let sid: u32 = marrow.WorldRead.get_block(pos.dim, pos.x, pos.y, pos.z)
+    if sid == 0u32 || sid == marrow.BLOCK_UNLOADED || is_state_air(sid) { return 0u32 }
+    let bf: marrow.BlockFacts = query_block_facts(sid)
+    if !bf.hardness.is_finite() || bf.hardness < 0.0f32 { return 0u32 }
+    let sname: str = read_block_state_name(sid)
+    if is_liquid_block(sid, bf, sname) { return 0u32 }
+    let base: str = state_base_id(sname)
+    if is_operator_only_block_id(base) { return 0u32 }
+
+    // Template frames never drop items (strict anti-dupe).
+    if w.frames.contains(pos) || base == "modularrouters:template_frame" {
+        if filter_non_empty_count(md) > 0u64 && md.params.flags.white_list { return 0u32 }
+        if !marrow.WorldWrite.set_block_flags(pos.dim, pos.x, pos.y, pos.z, 0u32,
+            marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS) {
+            return 0u32
+        }
+        let _ = w.frames.remove(pos)
+        let _ = marrow.WorldWrite.set_block_imitate(pos.dim, pos.x, pos.y, pos.z, 0u32, 0.0f32, 0u32)
+        marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, [0u8; 6], [0u8; 6])
+        mimics_out.push(MimicEntry { pos: pos, state_name: "", is_router: false })
+        w.dirty = true
+        return sid
+    }
+
+    // Sibling Modular Router: respect Security Upgrade and preserve full stateful drop.
+    if w.routers.contains(pos) {
+        if w.routers.get_view(pos) is .Some(rv) {
+            if !is_uuid_permitted(rv, r.owner.uuid) { return 0u32 }
+        }
+        let r_cand: SavedStack = SavedStack.plain(ids.router, 1i32)
+        if !filter_test_item(mut rc, ids, mk, md, r_cand) { return 0u32 }
+        if !marrow.WorldWrite.set_block_flags(pos.dim, pos.x, pos.y, pos.z, 0u32,
+            marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS) {
+            return 0u32
+        }
+        router_unregister_ports(pos)
+        clear_router_overrides(pos)
+        marrow.WorldWrite.redstone_set_sided(pos.dim, pos.x, pos.y, pos.z, [0u8; 6], [0u8; 6])
+        marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
+        if w.routers.remove(pos) is .Some(sr) {
+            let had_camo: bool = !sr.camo_state.is_empty()
+            let (sd, spill): (SavedRouterData, SavedStack) = router_to_saved_drop(sr, ids)
+            let drop_r: SavedStack = SavedStack.plain(ids.router, 1i32)
+            if !sd.is_empty_default() {
+                let enc: Vec<u8> = encode_saved_router(sd)
+                if mcp1_set_key(drop_r.mcp1.view_of(), COMP_KEY_ROUTER, .Some(enc.view_of())) is .Some(nb) {
+                    drop_r.mcp1 = nb
+                }
+            }
+            insert_or_drop(mut r, pos, drop_r)
+            if !spill.is_empty() { insert_or_drop(mut r, pos, spill) }
+            if had_camo { mimics_out.push(MimicEntry { pos: pos, state_name: "", is_router: true }) }
+            w.dirty = true
+        }
+        return sid
+    }
+
+    if match_by_block {
+        let bih0: u64 = marrow.WorldRead.block_to_item(sid)
+        let bih: u64 = if bih0 != 0u64 {
+            bih0
+        } else {
+            match marrow.WorldRead.block_meta(sid) {
+                .Some(bm) => bm.block_item_hash,
+                .None => 0u64,
+            }
+        }
+        if bih == 0u64 {
+            if filter_non_empty_count(md) > 0u64 && md.params.flags.white_list { return 0u32 }
+        } else if !filter_test_item(mut rc, ids, mk, md, SavedStack.plain(bih, 1i32)) {
+            return 0u32
+        }
+    }
+
+    let pick: SavedStack = if md.pickaxe.is_empty() {
+        SavedStack.plain(ids.stone_pickaxe, 1i32)
+    } else {
+        md.pickaxe.clone_stack()
+    }
+    let pick_sh: marrow.StackHandle = saved_to_live(mut pick)
+    let pick_hash: u64 = pick.item_hash
+    let pick_meta: u32 = stack_meta_id(pick_sh)
+    if pick_meta == marrow.META_ID_INVALID { return 0u32 }
+
+    if cfg.breaker_harvest_limit {
+        let tc: u32 = marrow.WorldRead.block_tool_check_for(pick_hash, pick_meta, sid)
+        if (tc & marrow.TOOL_CHECK_KNOWN) == 0u32 || (tc & marrow.TOOL_CHECK_CAN_HARVEST) == 0u32 {
+            return 0u32
+        }
+    }
+
+    let loot: [marrow.LootStack; 64] = [marrow.loot_stack_empty(); 64]
+    let ln_raw: u32 = marrow.WorldWrite.roll_block_loot(
+        pos.dim, pos.x, pos.y, pos.z, sid, owner_pid,
+        pick_hash, pick_meta, marrow.ROLL_LOOT_INCLUDE_BE, mut loot,
+    )
+    let ln: u64 = if ln_raw > 64u32 { 64u64 } else { ln_raw.to_u64() }
+
+    let drops: Vec<SavedStack> = Vec.with_capacity<SavedStack>(ln)
+    let any_match: bool = false
+    let i: u64 = 0u64
+    while i < ln {
+        let ls: marrow.LootStack = loot[i]
+        if ls.item_hash != 0u64 && ls.count > 0u32 && ls.meta_id != marrow.META_ID_INVALID {
+            let st: SavedStack = saved_from_live(make_stack_handle(ls.item_hash, ls.count.to_i64(), ls.meta_id))
+            if !st.is_empty() {
+                if match_by_block || filter_test_item(mut rc, ids, mk, md, st) {
+                    any_match = true
+                }
+                drops.push(move st)
+            }
+        }
+        i += 1u64
+    }
+    if !match_by_block {
+        if drops.is_empty() {
+            if filter_non_empty_count(md) > 0u64 && md.params.flags.white_list { return 0u32 }
+        } else if !any_match {
+            return 0u32
+        }
+    }
+
+    let repl_sid: u32 = if sname.contains("waterlogged=true") {
+        rc.resolve_state("minecraft:water[level=0]")
+    } else {
+        0u32
+    }
+    if !marrow.WorldWrite.set_block_flags(
+        pos.dim, pos.x, pos.y, pos.z, repl_sid,
+        marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS,
+    ) {
+        return 0u32
+    }
+
+    let di: u64 = 0u64
+    while di < drops.len() {
+        insert_or_drop(mut r, pos, drops[di])
+        di += 1u64
+    }
+    let _ = marrow.WorldWrite.block_spawn_after_break(
+        pos.dim, pos.x, pos.y, pos.z, sid,
+        pick_hash, pick_meta, cfg.block_break_xp_drops,
+    )
     sid
 }
 
@@ -998,35 +1405,46 @@ priv fn exec_fluid_module(
         }
     }
 
-    // 3. In-world fluid pickup / pour (vanilla water/lava/powder_snow & waterlogged blocks).
+    // 3. In-world fluid pickup / pour via `BucketPickup` / `LiquidBlockContainer`
+    //    (vanilla water/lava/waterlogged/powder snow + arbitrary modded fluids + `WATER_EVAPORATES`).
     let (perm_ok, _): (bool, u32) = check_router_world_perm(r.owner, tgt.pos)
     if !perm_ok { return false }
-    let sid: u32 = marrow.WorldRead.get_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z)
-    let bf: marrow.BlockFacts = query_block_facts(sid)
-    let sname: str = read_block_state_name(sid)
     if dir == .ToRouter {
-        let is_wl: bool = sname.contains("waterlogged=true")
-        let is_src: bool = (bf.flags & marrow.BLOCK_FLUID_SOURCE) != 0u32
-        let fh: u64 = if is_wl || (is_src && (bf.flags & marrow.BLOCK_FLUID_WATER) != 0u32) {
-            ids.fluid_water
-        } else if is_src && (bf.flags & marrow.BLOCK_FLUID_LAVA) != 0u32 {
-            ids.fluid_lava
-        } else if state_base_id(sname) == "minecraft:powder_snow" {
+        let .Some(pk) = marrow.WorldWrite.fluid_pickup_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, true) else {
+            return false
+        }
+        let fh: u64 = if pk.fluid_hash != 0u64 {
+            pk.fluid_hash
+        } else if pk.bucket_item_hash == ids.powder_snow_bucket {
             ids.powder_snow
         } else {
             0u64
         }
-        if fh == 0u64 || !filter_test_fluid(mut rc, ids, md, fh) { return false }
-        if item_fluid_insert(ids, mut r.buffer, fh, BUCKET_VOLUME, true) != BUCKET_VOLUME { return false }
-        if is_wl {
-            let dry: str = state_with_prop(sname, "waterlogged", "false")
-            let dry_sid: u32 = rc.resolve_state(dry)
-            if dry_sid == 0u32 { return false }
-            marrow.WorldWrite.set_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, dry_sid)
+        if fh != 0u64 {
+            if !filter_test_fluid(mut rc, ids, md, fh) { return false }
+        } else if pk.bucket_item_hash != 0u64 {
+            if !filter_test_item(mut rc, ids, .Fluid1, md, SavedStack.plain(pk.bucket_item_hash, 1i32)) { return false }
         } else {
-            marrow.WorldWrite.set_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, 0u32)
+            return false
         }
-        let _ = item_fluid_insert(ids, mut r.buffer, fh, BUCKET_VOLUME, false)
+        let is_empty_bucket: bool = r.buffer.count == 1i32 && r.buffer.item_hash == ids.bucket
+        let amt_mb: i64 = if pk.amount_mb > 0u32 { pk.amount_mb.to_i64() } else { BUCKET_VOLUME }
+        if is_empty_bucket {
+            if pk.bucket_item_hash == 0u64 { return false }
+        } else {
+            if fh == 0u64 || item_fluid_insert(ids, mut r.buffer, fh, amt_mb, true) != amt_mb { return false }
+        }
+        let .Some(done) = marrow.WorldWrite.fluid_pickup_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, false) else {
+            return false
+        }
+        if is_empty_bucket {
+            let bh: u64 = if done.bucket_item_hash != 0u64 { done.bucket_item_hash } else { pk.bucket_item_hash }
+            r.buffer.item_hash = bh
+            r.buffer.count = 1i32
+            r.buffer.meta_id = 0u32
+        } else {
+            let _ = item_fluid_insert(ids, mut r.buffer, fh, amt_mb, false)
+        }
         let snd: str = if fh == ids.fluid_lava { "minecraft:item.bucket.fill_lava" } else if fh == ids.powder_snow { "minecraft:item.bucket.fill_powder_snow" } else { "minecraft:item.bucket.fill" }
         router_play_sound(r, tgt.pos, id_hash_str(snd), 1.0f32, 1.0f32)
         r.rev += 1u64
@@ -1034,39 +1452,43 @@ priv fn exec_fluid_module(
     } else {
         let (fh, can_ex): (u64, i64) = item_fluid_extract(ids, mut r.buffer, 0u64, BUCKET_VOLUME, true)
         if can_ex < BUCKET_VOLUME || !filter_test_fluid(mut rc, ids, md, fh) { return false }
+        let sid: u32 = marrow.WorldRead.get_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z)
+        if sid == marrow.BLOCK_UNLOADED { return false }
         let is_air: bool = is_state_air(sid)
-        let can_wl: bool = fh == ids.fluid_water && sname.contains("waterlogged=false")
-        let is_repl: bool = (bf.flags & marrow.BLOCK_REPLACEABLE) != 0u32
-        if !md.params.fluid_force_empty && !is_air && !can_wl { return false }
-        if !is_air && !can_wl && !is_repl { return false }
-        let dim_nm: str = read_dim_name(tgt.pos.dim)
-        if fh == ids.fluid_water && dim_nm == "minecraft:the_nether" {
-            let _ = item_fluid_extract(ids, mut r.buffer, fh, BUCKET_VOLUME, false)
-            router_play_sound(r, tgt.pos, id_hash_str("minecraft:block.fire.extinguish"), 0.5f32, 2.6f32)
-            if r.muffler_count < 2i32 {
-                let p: marrow.Vec3d = marrow.Vec3d { x: tgt.pos.x.to_f64() + 0.5f64, y: tgt.pos.y.to_f64() + 0.5f64, z: tgt.pos.z.to_f64() + 0.5f64 }
-                let d: marrow.Vec3d = marrow.Vec3d { x: 0.3f64, y: 0.3f64, z: 0.3f64 }
-                let _ = marrow.WorldWrite.spawn_particle(tgt.pos.dim, ids.part_large_smoke, p, d, 0.02f32, 8u32, 0u64, 0u32)
+        // Powder snow is a SolidBucketItem block, not a BuiltInRegistries.FLUID entry.
+        if fh == ids.powder_snow {
+            let bf: marrow.BlockFacts = query_block_facts(sid)
+            let is_repl: bool = (bf.flags & marrow.BLOCK_REPLACEABLE) != 0u32
+            if !is_air && !(md.params.fluid_force_empty && is_repl) { return false }
+            let ps_sid: u32 = rc.resolve_state("minecraft:powder_snow")
+            if ps_sid == 0u32 { return false }
+            if !marrow.WorldWrite.set_block_flags(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, ps_sid,
+                marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS) {
+                return false
             }
+            let _ = item_fluid_extract(ids, mut r.buffer, fh, BUCKET_VOLUME, false)
+            router_play_sound(r, tgt.pos, id_hash_str("minecraft:item.bucket.empty_powder_snow"), 1.0f32, 1.0f32)
             r.rev += 1u64
             return true
         }
-        let place_sid: u32 = if can_wl {
-            rc.resolve_state(state_with_prop(sname, "waterlogged", "true"))
-        } else if fh == ids.fluid_water {
-            rc.resolve_state("minecraft:water[level=0]")
-        } else if fh == ids.fluid_lava {
-            rc.resolve_state("minecraft:lava[level=0]")
-        } else if fh == ids.powder_snow {
-            rc.resolve_state("minecraft:powder_snow")
-        } else {
-            0u32
+        let sim_st: u8 = marrow.WorldWrite.fluid_place_block(
+            tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, fh, marrow.FLUID_PLACE_SIMULATE,
+        )
+        if sim_st == marrow.FLUID_PLACE_FAILED { return false }
+        if !md.params.fluid_force_empty && !is_air {
+            let is_wl_evap: bool = sim_st == marrow.FLUID_PLACE_EVAPORATED
+                && read_block_state_name(sid).contains("waterlogged=false")
+            if sim_st != marrow.FLUID_PLACE_WATERLOGGED && !is_wl_evap { return false }
         }
-        if place_sid == 0u32 { return false }
-        marrow.WorldWrite.set_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, place_sid)
+        let st: u8 = marrow.WorldWrite.fluid_place_block(
+            tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, fh, marrow.FLUID_PLACE_DROP_REPLACED,
+        )
+        if st == marrow.FLUID_PLACE_FAILED { return false }
         let _ = item_fluid_extract(ids, mut r.buffer, fh, BUCKET_VOLUME, false)
-        let snd: str = if fh == ids.fluid_lava { "minecraft:item.bucket.empty_lava" } else if fh == ids.powder_snow { "minecraft:item.bucket.empty_powder_snow" } else { "minecraft:item.bucket.empty" }
-        router_play_sound(r, tgt.pos, id_hash_str(snd), 1.0f32, 1.0f32)
+        if st != marrow.FLUID_PLACE_EVAPORATED {
+            let snd: str = if fh == ids.fluid_lava { "minecraft:item.bucket.empty_lava" } else { "minecraft:item.bucket.empty" }
+            router_play_sound(r, tgt.pos, id_hash_str(snd), 1.0f32, 1.0f32)
+        }
         r.rev += 1u64
         true
     }
@@ -1092,9 +1514,90 @@ priv fn exec_player_module(
     if cfg.is_dim_blacklisted(read_dim_name(r.pos.dim)) || cfg.is_dim_blacklisted(read_dim_name(pdim)) {
         return false
     }
+    let ipt: i32 = md.effective_ipt(ids, r.items_per_tick)
+    let reg: i32 = md.effective_regulator(ids)
     let sect: PlayerSection = md.params.player_section
     if sect == .Ender {
-        // Pending GAP-MR-02 (WorldWrite.player_ender_chest_transfer). Fail closed.
+        let ec: [marrow.ContainerSlot; 27] = [marrow.container_slot_empty(); 27]
+        let en_raw: u32 = marrow.WorldRead.player_ender_chest_slots(pid, mut ec)
+        let en: u64 = if en_raw > 27u32 { 27u64 } else { en_raw.to_u64() }
+        if md.params.player_dir == .ToRouter {
+            if !r.buffer.is_empty() && marrow.Data.tag_has(ids.tag_player_blacklist, resource.key_from_bits(r.buffer.item_hash)) {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < en {
+                let cs: marrow.ContainerSlot = ec[i]
+                if cs.item_hash != 0u64 && cs.count > 0u32 && cs.meta_id != marrow.META_ID_INVALID && cs.slot < 27u16 {
+                    if !marrow.Data.tag_has(ids.tag_player_blacklist, resource.key_from_bits(cs.item_hash)) {
+                        let cand: SavedStack = saved_from_live(make_stack_handle(cs.item_hash, cs.count.to_i64(), cs.meta_id))
+                        if !cand.is_empty()
+                            && (r.buffer.is_empty() || saved_same_item_and_meta(r.buffer, cand))
+                            && filter_test_item(mut rc, ids, .Player, md, cand) {
+                            let ms: i32 = query_max_stack(cand.item_hash, cs.meta_id)
+                            let space: i32 = if r.buffer.is_empty() { ms } else { ms - r.buffer.count }
+                            let want: i32 = if ipt < space { ipt } else { space }
+                            if want > cand.count { want = cand.count }
+                            if reg > 0i32 {
+                                let have: i32 = 0i32
+                                let k: u64 = 0u64
+                                while k < en {
+                                    if ec[k].item_hash == cand.item_hash && ec[k].count > 0u32 {
+                                        have += clamp_i64(ec[k].count.to_i64(), 0i64, 99i64).to_i32()
+                                    }
+                                    k += 1u64
+                                }
+                                let allow: i32 = have - reg
+                                if allow < want { want = allow }
+                            }
+                            if want > 0i32 {
+                                let tr: marrow.TransferResult = marrow.WorldWrite.player_ender_chest_transfer(
+                                    pid, cs.slot, cs.item_hash, cs.meta_id, -(want.to_i64()), 0u16, false,
+                                )
+                                // `player_ender_chest_transfer` returns negative `moved` on extract.
+                                let got: i32 = if tr.moved < 0i64 { clamp_i64(-tr.moved, 0i64, want.to_i64()).to_i32() } else { 0i32 }
+                                if got > 0i32 {
+                                    let _ = router_buffer_insert(mut r, cand.with_count(got), ms, false)
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            return false
+        }
+        // FROM_ROUTER -> Ender Chest
+        if r.buffer.is_empty() { return false }
+        if marrow.Data.tag_has(ids.tag_player_blacklist, resource.key_from_bits(r.buffer.item_hash)) { return false }
+        if !filter_test_item(mut rc, ids, .Player, md, r.buffer) { return false }
+        let live_buf: marrow.StackHandle = saved_to_live(mut r.buffer)
+        let mid: u32 = stack_meta_id(live_buf)
+        if mid == marrow.META_ID_INVALID { return false }
+        let n_send: i32 = if ipt < r.buffer.count { ipt } else { r.buffer.count }
+        if reg > 0i32 {
+            let have: i32 = 0i32
+            let k: u64 = 0u64
+            while k < en {
+                if ec[k].item_hash == r.buffer.item_hash && ec[k].count > 0u32 {
+                    have += clamp_i64(ec[k].count.to_i64(), 0i64, 99i64).to_i32()
+                }
+                k += 1u64
+            }
+            let allow: i32 = reg - have
+            if allow <= 0i32 { return false }
+            if allow < n_send { n_send = allow }
+        }
+        if n_send <= 0i32 { return false }
+        let tr: marrow.TransferResult = marrow.WorldWrite.player_ender_chest_transfer(
+            pid, marrow.STORAGE_SLOT_ANY, r.buffer.item_hash, mid, n_send.to_i64(), 0u16, false,
+        )
+        let sent: i32 = if tr.moved > 0i64 { clamp_i64(tr.moved, 0i64, n_send.to_i64()).to_i32() } else { 0i32 }
+        if sent > 0i32 {
+            let _ = router_buffer_extract(mut r, sent, false)
+            return true
+        }
         return false
     }
     let (s_lo, s_hi): (u16, u16) = match sect {
@@ -1104,8 +1607,6 @@ priv fn exec_player_module(
         .Offhand => (40u16, 41u16),
         .Ender => (0u16, 0u16),
     }
-    let ipt: i32 = md.effective_ipt(ids, r.items_per_tick)
-    let reg: i32 = md.effective_regulator(ids)
 
     if md.params.player_dir == .ToRouter {
         if !r.buffer.is_empty() && marrow.Data.tag_has(ids.tag_player_blacklist, resource.key_from_bits(r.buffer.item_hash)) {
@@ -1330,7 +1831,8 @@ priv fn exec_vacuum_module(
         return did
     }
 
-    // Item mode (note: ItemEntity.hasPickUpDelay() awaits GAP-ART-08.2 `ED_FLAG_PICKUP_DELAY`).
+    // Item mode: respects `ItemEntity.hasPickUpDelay()` unless Fast Pickup Augment is installed.
+    let fast_pickup: bool = md.augment_count(ids, .FastPickup) > 0i32
     let reg: i32 = md.effective_regulator(ids)
     let to_pick: i32 = ipt
     let i: u64 = 0u64
@@ -1338,6 +1840,15 @@ priv fn exec_vacuum_module(
         let eid: ai.EntityId = eids[i]
         if marrow.WorldRead.entity_get(eid) is .Some(info) {
             if info.type_hash == ids.ent_item && (info.flags & marrow.ENTITY_FLAG_DEAD) == 0u32 {
+                let delayed: bool = if fast_pickup {
+                    false
+                } else {
+                    match marrow.WorldRead.entity_details(eid) {
+                        .Some(ed) => (ed.flags & marrow.ED_FLAG_PICKUP_DELAY) != 0u32,
+                        .None => false,
+                    }
+                }
+                if delayed { i += 1u64; continue }
                 let sh: marrow.StackHandle = marrow.WorldRead.entity_item(eid, 0u8)
                 if !marrow.stack_handle_is_empty(sh) {
                     let cand: SavedStack = saved_from_live(sh)
@@ -1376,59 +1887,358 @@ priv fn exec_vacuum_module(
     to_pick < ipt
 }
 
+/// Applies a `SyntheticActResult` back to `r.buffer` and drops any overflow stacks at `drop_pos`.
+priv fn finish_activator_result(
+    mut w: MrWorld,
+    mut r: RouterNode,
+    drop_pos: DimPos,
+    held_hash: u64,
+    target_block_hash: u64,
+    res: marrow.SyntheticActResult,
+    ov: [marrow.StackHandle],
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if res.status == marrow.SYNTH_STATUS_THREW {
+        // Session-scoped blacklist (cleared on restart), matching upstream handleBlacklisting.
+        if held_hash != 0u64 {
+            if w.act_item_blacklist.len() < 1024u64 { let _ = w.act_item_blacklist.insert(held_hash) }
+        } else if target_block_hash != 0u64 {
+            if w.act_block_blacklist.len() < 1024u64 { let _ = w.act_block_blacklist.insert(target_block_hash) }
+        }
+        return false
+    }
+    let oi: u64 = 0u64
+    while oi < res.overflow_count.to_u64() && oi < ov.len() {
+        drop_stack_at_block(drop_pos, ov[oi])
+        oi += 1u64
+    }
+    if res.status == marrow.SYNTH_STATUS_CONSUMED || res.status == marrow.SYNTH_STATUS_PASS {
+        let next_buf: SavedStack = if marrow.stack_handle_is_empty(res.main_hand) {
+            SavedStack.empty()
+        } else {
+            saved_from_live(res.main_hand)
+        }
+        if res.status == marrow.SYNTH_STATUS_CONSUMED
+            || next_buf.count != r.buffer.count
+            || !saved_same_item_and_meta(r.buffer, next_buf) {
+            r.buffer = next_buf
+            r.rev += 1u64
+        }
+    }
+    res.status == marrow.SYNTH_STATUS_CONSUMED
+}
+
 priv fn exec_activator_module(
+    mut w: MrWorld,
     mut rc: RegistryCache,
     ids: IdCache,
+    mut rng: u64,
     mut r: RouterNode,
+    mod_idx: u64,
     md: ModuleData,
     range: i32,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if md.params.facing == .None { return false }
-    if !r.buffer.is_empty() && marrow.Data.tag_has(ids.tag_activator_blacklist, resource.key_from_bits(r.buffer.item_hash)) {
-        return false
+    let held_hash: u64 = if r.buffer.is_empty() { 0u64 } else { r.buffer.item_hash }
+    if held_hash != 0u64 {
+        if w.act_item_blacklist.contains(held_hash) { return false }
+        if marrow.Data.tag_has(ids.tag_activator_blacklist, resource.key_from_bits(held_hash)) {
+            return false
+        }
     }
     let flt_empty: bool = filter_non_empty_count(md) == 0u64
     if !r.buffer.is_empty() && !filter_test_item(mut rc, ids, .Activator, md, r.buffer) { return false }
     if r.buffer.is_empty() && !flt_empty && md.params.flags.white_list { return false }
 
-    // Only `ITEM_OR_BLOCK` with `minecraft:bone_meal` has a real vanilla server primitive
-    // on `snap-bb690a97` (`WorldWrite.apply_bonemeal`). All other `useItemOn`, `useItem`,
-    // `interactOn`, and `attack` actions fail closed pending `GAP-MR-01`.
-    if md.params.act_action != .ItemOrBlock || r.buffer.is_empty() || r.buffer.item_hash != ids.bone_meal {
-        return false
-    }
     let abs_dir: u8 = rel_dir_to_abs(md.params.facing, r.facing)
     let (sx, sy, sz): (i32, i32, i32) = dir_step(abs_dir)
-    let x_off: i32 = sx
-    let y_off: i32 = sy
-    let z_off: i32 = sz
-    let tp: DimPos = dpos_step(r.pos, abs_dir, 1i32)
-    let look: LookDir = md.params.act_look
-    if look != .Level {
-        let adj_sid: u32 = marrow.WorldRead.get_block(tp.dim, tp.x, tp.y, tp.z)
-        let adj_bf: marrow.BlockFacts = query_block_facts(adj_sid)
-        if (adj_bf.flags & marrow.BLOCK_FULL_CUBE) != 0u32 {
-            y_off = if look == .Above { -1i32 } else { 1i32 }
+    let front: DimPos = dpos_step(r.pos, abs_dir, 1i32)
+    let centre: marrow.Vec3d = marrow.Vec3d {
+        x: r.pos.x.to_f64() + 0.5f64,
+        y: r.pos.y.to_f64() + 0.5f64,
+        z: r.pos.z.to_f64() + 0.5f64,
+    }
+    let actor_pos: marrow.Vec3d = marrow.Vec3d {
+        x: centre.x + sx.to_f64() * 0.501f64,
+        y: centre.y + sy.to_f64() * 0.501f64,
+        z: centre.z + sz.to_f64() * 0.501f64,
+    }
+    if !is_pos_loaded(front) || !is_in_world_border(front) { return false }
+
+    let held_sh: marrow.StackHandle = if r.buffer.is_empty() {
+        marrow.stack_handle_empty()
+    } else {
+        let sh: marrow.StackHandle = saved_to_live(mut r.buffer)
+        if stack_meta_id(sh) == marrow.META_ID_INVALID { return false }
+        sh
+    }
+    let sneak_flag: u32 = if md.params.act_sneak { marrow.SYNTH_FLAG_SNEAKING } else { 0u32 }
+    let router_sid: u32 = marrow.WorldRead.get_block(r.pos.dim, r.pos.x, r.pos.y, r.pos.z)
+    let ov: [marrow.StackHandle; 16] = [marrow.stack_handle_empty(); 16]
+
+    if md.params.act_action == .ItemOrBlock {
+        let look: LookDir = md.params.act_look
+        let yaw: f32 = yaw_from_facing(abs_dir)
+        let pitch: f32 = if abs_dir == DIR_UP {
+            -90.0f32
+        } else if abs_dir == DIR_DOWN {
+            90.0f32
         } else {
-            tp.y += if look == .Above { 1i32 } else { -1i32 }
-            y_off = if look == .Above { 1i32 } else { -1i32 }
+            match look { .Level => 0.0f32, .Above => -45.0f32, .Below => 45.0f32 }
         }
-    }
-    let r2: i64 = range.to_i64() * range.to_i64()
-    while dpos_dist_sq(r.pos, tp) <= r2 {
-        if !is_pos_loaded(tp) { return false }
-        let sid: u32 = marrow.WorldRead.get_block(tp.dim, tp.x, tp.y, tp.z)
-        if !is_state_air(sid) {
-            let (ok, _): (bool, u32) = check_router_world_perm(r.owner, tp)
-            if ok && marrow.WorldWrite.apply_bonemeal(tp.dim, tp.x, tp.y, tp.z) {
-                let _ = router_buffer_extract(mut r, 1i32, false)
-                return true
+        let fp_vec: marrow.Vec3d = actor_pos
+        let x_off: i32 = sx
+        let y_off: i32 = sy
+        let z_off: i32 = sz
+        let tp: DimPos = front
+        let fb_face: u8 = dir_opposite(abs_dir)
+        if look != .Level {
+            let adj_sid: u32 = marrow.WorldRead.get_block(tp.dim, tp.x, tp.y, tp.z)
+            let adj_bf: marrow.BlockFacts = query_block_facts(adj_sid)
+            if (adj_bf.flags & marrow.BLOCK_FULL_CUBE) != 0u32 {
+                // Upstream QoL: blocked horizontally while looking above/below -> aim at top/bottom face.
+                if look == .Above {
+                    fp_vec = marrow.Vec3d { x: tp.x.to_f64() + 0.5f64, y: tp.y.to_f64() + 1.5f64, z: tp.z.to_f64() + 0.5f64 }
+                    y_off = -1i32
+                    fb_face = DIR_UP
+                } else {
+                    fp_vec = marrow.Vec3d { x: tp.x.to_f64() + 0.5f64, y: tp.y.to_f64() - 0.5f64, z: tp.z.to_f64() + 0.5f64 }
+                    y_off = 1i32
+                    fb_face = DIR_DOWN
+                }
+            } else if look == .Above {
+                tp.y += 1i32
+                y_off = 1i32
+            } else {
+                tp.y -= 1i32
+                y_off = -1i32
             }
-            return false
         }
-        tp.x += x_off; tp.y += y_off; tp.z += z_off
+
+        let found: bool = false
+        let hit_bp: DimPos = front
+        let hit_face: u8 = fb_face
+        let hit_pos: marrow.Vec3d = marrow.Vec3d { x: front.x.to_f64() + 0.5f64, y: front.y.to_f64() + 0.5f64, z: front.z.to_f64() + 0.5f64 }
+        let hit_sid: u32 = 0u32
+        let r2: i64 = range.to_i64() * range.to_i64()
+        while dpos_dist_sq(r.pos, tp) <= r2 {
+            if !is_pos_loaded(tp) { break }
+            let sid: u32 = marrow.WorldRead.get_block(tp.dim, tp.x, tp.y, tp.z)
+            if sid != marrow.BLOCK_UNLOADED && !is_state_air(sid) {
+                let bf: marrow.BlockFacts = query_block_facts(sid)
+                let flowing_only: bool = (bf.flags & marrow.BLOCK_FLUID_ANY) != 0u32
+                    && (bf.flags & marrow.BLOCK_FLUID_SOURCE) == 0u32
+                    && is_liquid_block(sid, bf, read_block_state_name(sid))
+                if !flowing_only {
+                    let tv: marrow.Vec3d = marrow.Vec3d { x: tp.x.to_f64() + 0.5f64, y: tp.y.to_f64() + 0.5f64, z: tp.z.to_f64() + 0.5f64 }
+                    let rdx: f64 = tv.x - fp_vec.x
+                    let rdy: f64 = tv.y - fp_vec.y
+                    let rdz: f64 = tv.z - fp_vec.z
+                    let dist: f64 = std.f64.sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+                    let used_ray: bool = false
+                    if dist > 0.001f64 {
+                        let rdir: marrow.Vec3d = marrow.Vec3d { x: rdx / dist, y: rdy / dist, z: rdz / dist }
+                        let rfl: u32 = marrow.RAYCAST_OUTLINE | marrow.RAYCAST_HIT_FLUIDS | marrow.RAYCAST_FLUID_SOURCE_ONLY
+                        if marrow.WorldRead.raycast_shapes(r.pos.dim, fp_vec, rdir, (dist + 0.75f64).to_f32(), rfl) is .Some(bh) {
+                            let bp: DimPos = dpos(bh.dim, bh.x, bh.y, bh.z)
+                            if bp != r.pos {
+                                hit_bp = bp
+                                hit_face = if bh.face <= 5u8 { bh.face } else { fb_face }
+                                hit_pos = bh.hit_pos
+                                hit_sid = if bh.block_id != 0u32 { bh.block_id } else { marrow.WorldRead.get_block(bp.dim, bp.x, bp.y, bp.z) }
+                                used_ray = true
+                                found = true
+                            }
+                        }
+                    }
+                    if !used_ray {
+                        // Small/off-center blocks (floor levers, buttons, young crops) still resolve cleanly.
+                        hit_bp = tp
+                        hit_face = fb_face
+                        hit_pos = tv
+                        hit_sid = sid
+                        found = true
+                    }
+                    break
+                }
+            }
+            tp.x += x_off; tp.y += y_off; tp.z += z_off
+        }
+
+        if found {
+            let (ok, _): (bool, u32) = check_router_world_perm(r.owner, hit_bp)
+            if !ok || !is_pos_in_bounds_for_synth(hit_bp, if hit_sid != 0u32 { hit_sid } else { router_sid }) {
+                return false
+            }
+            let hbase: str = state_base_id(read_block_state_name(hit_sid))
+            if is_operator_only_block_id(hbase) { return false }
+            let hbh: u64 = if hbase.is_empty() { 0u64 } else { id_hash_str(hbase) }
+            if hbh != 0u64 && w.act_block_blacklist.contains(hbh) { return false }
+            // Also verify adjacent placement block when holding a BlockItem on a non-replaceable target.
+            if held_hash != 0u64 && marrow.WorldRead.item_to_block(held_hash).is_some() {
+                let hbf: marrow.BlockFacts = query_block_facts(hit_sid)
+                if (hbf.flags & marrow.BLOCK_REPLACEABLE) == 0u32 {
+                    let adj_p: DimPos = dpos_step(hit_bp, hit_face, 1i32)
+                    let (aok, _): (bool, u32) = check_router_world_perm(r.owner, adj_p)
+                    if !aok || !is_pos_in_bounds_for_synth(adj_p, router_sid) { return false }
+                }
+            }
+            let req: marrow.SyntheticActReq = marrow.synthetic_act_req_empty()
+            req.kind = marrow.SYNTH_ACT_USE_ON_BLOCK
+            req.flags = marrow.SYNTH_FLAG_FALLBACK_USE_ITEM | sneak_flag
+            req.dim = r.pos.dim
+            req.owner_uuid_hi = r.owner.uuid.hi
+            req.owner_uuid_lo = r.owner.uuid.lo
+            req.actor_pos = actor_pos
+            req.yaw = yaw
+            req.pitch = pitch
+            req.held = held_sh
+            req.hit_x = hit_bp.x
+            req.hit_y = hit_bp.y
+            req.hit_z = hit_bp.z
+            req.hit_face = hit_face
+            req.hit_pos = hit_pos
+            let res: marrow.SyntheticActResult = marrow.WorldWrite.synthetic_player_act(req, mut ov)
+            return finish_activator_result(mut w, mut r, front, held_hash, hbh, res, ov)
+        }
+
+        // Miss: use held item in air (e.g. snowball, egg, XP bottle, splash potion).
+        if held_hash == 0u64 { return false }
+        let (fok, _): (bool, u32) = check_router_world_perm(r.owner, front)
+        if !fok || !is_pos_in_bounds_for_synth(front, router_sid) { return false }
+        let req: marrow.SyntheticActReq = marrow.synthetic_act_req_empty()
+        req.kind = marrow.SYNTH_ACT_USE_ITEM
+        req.flags = sneak_flag
+        req.dim = r.pos.dim
+        req.owner_uuid_hi = r.owner.uuid.hi
+        req.owner_uuid_lo = r.owner.uuid.lo
+        req.actor_pos = actor_pos
+        req.yaw = yaw
+        req.pitch = pitch
+        req.held = held_sh
+        req.hit_x = front.x
+        req.hit_y = front.y
+        req.hit_z = front.z
+        req.hit_face = fb_face
+        req.hit_pos = hit_pos
+        let res: marrow.SyntheticActResult = marrow.WorldWrite.synthetic_player_act(req, mut ov)
+        return finish_activator_result(mut w, mut r, front, held_hash, 0u64, res, ov)
     }
-    false
+
+    // Entity targeting: `UseItemOnEntity` or `AttackEntity`.
+    let is_attack: bool = md.params.act_action == .AttackEntity
+    let expand: f64 = range.to_f64() * 0.5f64
+    let move_by: f64 = expand + 0.5f64
+    let bcx: f64 = centre.x + sx.to_f64() * move_by
+    let bcy: f64 = centre.y + sy.to_f64() * move_by
+    let bcz: f64 = centre.z + sz.to_f64() * move_by
+    let mn: marrow.Vec3d = marrow.Vec3d { x: bcx - expand, y: bcy - expand, z: bcz - expand }
+    let mx: marrow.Vec3d = marrow.Vec3d { x: bcx + expand, y: bcy + expand, z: bcz + expand }
+    let eids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let en: u32 = marrow.WorldRead.entity_query_box(r.pos.dim, mn, mx, mut eids)
+    if en == 0u32 { return false }
+
+    let cands: Vec<(ai.EntityId, f64)> = Vec.new<(ai.EntityId, f64)>()
+    let i: u64 = 0u64
+    while i < en.to_u64() && i < 64u64 {
+        let eid: ai.EntityId = eids[i]
+        if marrow.WorldRead.entity_get(eid) is .Some(info) {
+            let alive: bool = info.dim == r.pos.dim
+                && (info.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_SPECTATOR)) == 0u32
+            if alive {
+                let pass: bool = if is_attack {
+                    (info.flags & marrow.ENTITY_FLAG_LIVING) != 0u32
+                        && !entity_type_in_tag(ids.tag_act_attack_bl, info.type_hash)
+                } else {
+                    info.type_hash != ids.ent_item
+                        && info.type_hash != ids.ent_xp_orb
+                        && !entity_type_in_tag(ids.tag_act_interact_bl, info.type_hash)
+                }
+                if pass {
+                    let dx: f64 = info.pos.x - centre.x
+                    let dy: f64 = info.pos.y - centre.y
+                    let dz: f64 = info.pos.z - centre.z
+                    cands.push((eid, dx * dx + dy * dy + dz * dz))
+                }
+            }
+        }
+        i += 1u64
+    }
+    if cands.is_empty() { return false }
+
+    let chosen: ai.EntityId = match md.params.act_entity_mode {
+        .Random => {
+            let idx: u64 = rng_next_u64(mut rng) % cands.len()
+            cands[idx].0
+        },
+        .Nearest | .RoundRobin => {
+            // Insertion sort by squared distance (n <= 64).
+            let si: u64 = 1u64
+            while si < cands.len() {
+                let key: (ai.EntityId, f64) = cands[si]
+                let sj: u64 = si
+                while sj > 0u64 && cands[sj - 1u64].1 > key.1 {
+                    cands[sj] = cands[sj - 1u64]
+                    sj -= 1u64
+                }
+                cands[sj] = key
+                si += 1u64
+            }
+            if md.params.act_entity_mode == .Nearest {
+                cands[0u64].0
+            } else {
+                let nxt: u64 = (r.mod_entity_idx[mod_idx].to_u64() + 1u64) % cands.len()
+                r.mod_entity_idx[mod_idx] = nxt.to_u32()
+                cands[nxt].0
+            }
+        },
+    }
+
+    let .Some(tinfo) = marrow.WorldRead.entity_get(chosen) else { return false }
+    let target_is_player: bool = tinfo.type_hash == ids.ent_player
+        || match marrow.WorldRead.entity_details(chosen) {
+            .Some(ed) => (ed.flags & marrow.ED_FLAG_IS_PLAYER) != 0u32,
+            .None => false,
+        }
+    if is_attack && target_is_player && r.has_security {
+        if marrow.WorldRead.entity_uuid(chosen) is .Some((hi, lo)) {
+            if is_uuid_permitted(r, Uuid128 { hi: hi, lo: lo }) { return false }
+        }
+    }
+    let tbp: DimPos = dpos(
+        r.pos.dim,
+        std.f64.floor(tinfo.pos.x).to_i32(),
+        std.f64.floor(tinfo.pos.y).to_i32(),
+        std.f64.floor(tinfo.pos.z).to_i32(),
+    )
+    let (tok, _): (bool, u32) = check_router_world_perm(r.owner, tbp)
+    if !tok || !is_pos_in_bounds_for_synth(tbp, router_sid) { return false }
+
+    let dx: f64 = tinfo.pos.x - actor_pos.x
+    let dy: f64 = tinfo.pos.y - (actor_pos.y + 1.62f64)
+    let dz: f64 = tinfo.pos.z - actor_pos.z
+    let horiz: f64 = std.f64.sqrt(dx * dx + dz * dz)
+    let yaw: f32 = (atan2_deg(dz, dx) - 90.0f64).to_f32()
+    let pitch: f32 = (-atan2_deg(dy, horiz)).to_f32()
+    let eye_y: f64 = if tinfo.bb_max.y > tinfo.pos.y + 0.2f64 { tinfo.bb_max.y - 0.15f64 } else { tinfo.pos.y + 0.5f64 }
+
+    let req: marrow.SyntheticActReq = marrow.synthetic_act_req_empty()
+    req.kind = if is_attack { marrow.SYNTH_ACT_ATTACK_ENTITY } else { marrow.SYNTH_ACT_INTERACT_ENTITY }
+    req.flags = sneak_flag | (if is_attack { marrow.SYNTH_FLAG_FULL_COOLDOWN } else { 0u32 })
+    req.dim = r.pos.dim
+    req.owner_uuid_hi = r.owner.uuid.hi
+    req.owner_uuid_lo = r.owner.uuid.lo
+    req.actor_pos = actor_pos
+    req.yaw = yaw
+    req.pitch = pitch
+    req.held = held_sh
+    req.hit_x = tbp.x
+    req.hit_y = tbp.y
+    req.hit_z = tbp.z
+    req.hit_face = dir_opposite(abs_dir)
+    req.hit_pos = marrow.Vec3d { x: tinfo.pos.x, y: eye_y, z: tinfo.pos.z }
+    req.target_entity = chosen
+    let res: marrow.SyntheticActResult = marrow.WorldWrite.synthetic_player_act(req, mut ov)
+    finish_activator_result(mut w, mut r, front, held_hash, 0u64, res, ov)
 }
 
 /// Executes all installed modules of `r` in slot order `0..8`.
@@ -1706,9 +2516,12 @@ pub fn execute_router_modules(
                 .Placer => {
                     let reg: i32 = md.effective_regulator(ids)
                     if !r.buffer.is_empty() && is_reg_ok(r, reg, false) && filter_test_item(mut rc, ids, mk, md, r.buffer) {
-                        let sid: u32 = try_place_saved_block(mut w, ids, r.owner, r.buffer.with_count(1i32), adj, abs_dir)
+                        let (sid, rem): (u32, SavedStack) = try_place_saved_block(
+                            mut w, mut rc, ids, cfg, r.pos, r.owner, r.buffer.with_count(1i32), adj, abs_dir, mut mimics_out,
+                        )
                         if sid != 0u32 {
                             let _ = router_buffer_extract(mut r, 1i32, false)
+                            if !rem.is_empty() { insert_or_drop(mut r, adj, rem) }
                             if cfg.placer_particles && r.muffler_count == 0i32 {
                                 let _ = marrow.WorldWrite.level_event(adj.dim, marrow.LEVEL_EVENT_DESTROY_BLOCK, adj.x, adj.y, adj.z, sid)
                             }
@@ -1717,10 +2530,18 @@ pub fn execute_router_modules(
                     }
                 },
                 .Breaker => {
-                    // Pending GAP-BG2-04 (`roll_block_loot` with stored pickaxe `(item_hash, meta_id)`)
-                    // and GAP-MR-03 (`block_tool_check_for` + `spawnAfterBreak`). Fail closed so we
-                    // never void drops or ignore Silk Touch / Fortune / harvest tier.
-                    did = false
+                    let reg: i32 = md.effective_regulator(ids)
+                    if is_reg_ok(r, reg, true) {
+                        let old_sid: u32 = try_break_block(
+                            mut w, mut rc, ids, cfg, mut r, mk, md, adj, md.params.break_match_block, mut mimics_out,
+                        )
+                        if old_sid != 0u32 {
+                            if cfg.breaker_particles && r.muffler_count == 0i32 {
+                                let _ = marrow.WorldWrite.level_event(adj.dim, marrow.LEVEL_EVENT_DESTROY_BLOCK, adj.x, adj.y, adj.z, old_sid)
+                            }
+                            did = true
+                        }
+                    }
                 },
                 .Extruder1 => {
                     let extend: bool = extruder_should_extend(mod_rs, power)
@@ -1729,9 +2550,12 @@ pub fn execute_router_modules(
                     let reg: i32 = md.effective_regulator(ids)
                     if extend && !r.buffer.is_empty() && dist < range && is_reg_ok(r, reg, false) {
                         let pp: DimPos = dpos_step(r.pos, abs_dir, dist + 1i32)
-                        let sid: u32 = try_place_saved_block(mut w, ids, r.owner, r.buffer.with_count(1i32), pp, abs_dir)
+                        let (sid, rem): (u32, SavedStack) = try_place_saved_block(
+                            mut w, mut rc, ids, cfg, r.pos, r.owner, r.buffer.with_count(1i32), pp, abs_dir, mut mimics_out,
+                        )
                         if sid != 0u32 {
                             let _ = router_buffer_extract(mut r, 1i32, false)
+                            if !rem.is_empty() { insert_or_drop(mut r, pp, rem) }
                             let nd: i32 = dist + 1i32
                             r.ext_dist[fi] = nd
                             if cfg.extruder_sound {
@@ -1747,11 +2571,25 @@ pub fn execute_router_modules(
                         if is_pos_loaded(bp) {
                             let sid: u32 = marrow.WorldRead.get_block(bp.dim, bp.x, bp.y, bp.z)
                             let bf: marrow.BlockFacts = query_block_facts(sid)
-                            if is_state_air(sid) || (bf.flags & marrow.BLOCK_FLUID_ANY) != 0u32 {
+                            let sname: str = read_block_state_name(sid)
+                            if is_state_air(sid) || is_liquid_block(sid, bf, sname) {
                                 r.ext_dist[fi] = dist - 1i32
                                 w.dirty = true
+                            } else {
+                                let old_sid: u32 = try_break_block(
+                                    mut w, mut rc, ids, cfg, mut r, mk, md, bp, false, mut mimics_out,
+                                )
+                                if old_sid != 0u32 {
+                                    let nd: i32 = dist - 1i32
+                                    r.ext_dist[fi] = nd
+                                    if cfg.extruder_sound {
+                                        if marrow.WorldRead.block_sounds(old_sid) is .Some(bs) {
+                                            router_play_sound(r, bp, bs.break_hash, 1.0f32, 0.5f32 + nd.to_f32() * 0.1f32)
+                                        }
+                                    }
+                                    did = true
+                                }
                             }
-                            // Solid block retract awaits GAP-BG2-04 + GAP-MR-03 (fail closed, zero loss).
                         }
                     }
                 },
@@ -1774,17 +2612,10 @@ pub fn execute_router_modules(
                                 let cur_sid: u32 = marrow.WorldRead.get_block(pp.dim, pp.x, pp.y, pp.z)
                                 let cur_bf: marrow.BlockFacts = query_block_facts(cur_sid)
                                 if is_state_air(cur_sid) || (cur_bf.flags & marrow.BLOCK_REPLACEABLE) != 0u32 {
-                                    let tf_sid0: u32 = rc.resolve_state("modularrouters:template_frame")
-                                    let tf_sid: u32 = if tf_sid0 != 0u32 {
-                                        tf_sid0
-                                    } else {
-                                        match marrow.Data.find_def_id(content.TBL_BLOCK.to_u8(), ids.template_frame) {
-                                            .Some(did) => marrow.mod_block_state(did),
-                                            .None => 0u32,
-                                        }
-                                    }
                                     let camo: str = orient_template_camo(mut rc, ih, abs_dir, r.facing)
                                     let camo_sid: u32 = rc.resolve_state(camo)
+                                    let tf_light: u8 = frame_light_for_camo(camo_sid, mimic)
+                                    let tf_sid: u32 = resolve_frame_state(mut rc, ids, tf_light)
                                     if tf_sid != 0u32 && !camo.is_empty() && is_state_ok_for_camo(ids, camo_sid) {
                                         if marrow.WorldWrite.place_block_as(owner_pid, pp.dim, pp.x, pp.y, pp.z, tf_sid, 0u64) {
                                             let tf: TemplateFrameNode = TemplateFrameNode { pos: pp, camo_state: camo.clone(), extended_mimic: mimic }
@@ -1901,7 +2732,7 @@ pub fn execute_router_modules(
                     did = exec_vacuum_module(mut rc, ids, cfg, mut r, mi, md, range)
                 },
                 .Activator => {
-                    did = exec_activator_module(mut rc, ids, mut r, md, range)
+                    did = exec_activator_module(mut w, mut rc, ids, mut rng, mut r, mi, md, range)
                 },
             }
 
@@ -1972,6 +2803,9 @@ pub fn tick_one_router(
         }
         router_sync_comparator(mut r)
     }
+    if !r.overrides_applied {
+        apply_router_overrides(mut rc, mut r)
+    }
     r.counter += 1i32
     r.pulse_counter += 1i32
 
@@ -2021,6 +2855,7 @@ pub fn router_check_redstone_pulse(
 ) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     if r.dirty_compile {
         let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, cfg, w.global_tick)
+        if !r.overrides_applied { apply_router_overrides(mut rc, mut r) }
         if st_ch { router_sync_blockstate(mut rc, r) }
         if camo_ch { mimics_out.push(MimicEntry { pos: r.pos, state_name: r.camo_state.clone(), is_router: true }) }
     }

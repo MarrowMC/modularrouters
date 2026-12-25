@@ -595,6 +595,7 @@ priv fn save_module_at_loc(
         if idx < N_MODULE_SLOTS && ids.module_of(r.modules[idx].item_hash) == .Some(mk) {
             if write_module_to_saved_live(mut r.modules[idx], mk, md) {
                 let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, srv.cfg, srv.world.global_tick)
+                if !r.overrides_applied { apply_router_overrides(mut rc, mut r) }
                 if st_ch { router_sync_blockstate(mut rc, r) }
                 if camo_ch {
                     let me: Vec<MimicEntry> = Vec.new<MimicEntry>()
@@ -1129,22 +1130,37 @@ priv fn handle_slot_click(
         let ps: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, ps_idx))
         if act == CLICK_LEFT || act == CLICK_RIGHT {
             let ms: i32 = if !carried.is_empty() { query_max_stack(carried.item_hash, carried.meta_id) } else { 99i32 }
+            let prev_carried: SavedStack = carried.clone_stack()
             if apply_real_slot_click(mut ps, mut carried, act, ms, ms, true) {
-                let _ = write_player_slot(player_id, ps_idx, mut ps)
+                if !write_player_slot(player_id, ps_idx, mut ps) {
+                    carried = prev_carried
+                }
             }
         } else if act == CLICK_HOTBAR && aux < 9u8 && aux.to_u16() != ps_idx {
             let hs: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, aux.to_u16()))
-            let _ = write_player_slot(player_id, ps_idx, mut hs)
-            let _ = write_player_slot(player_id, aux.to_u16(), mut ps)
+            let orig_ps: SavedStack = ps.clone_stack()
+            if write_player_slot(player_id, ps_idx, mut hs) {
+                if !write_player_slot(player_id, aux.to_u16(), mut ps) {
+                    let _ = write_player_slot(player_id, ps_idx, mut orig_ps)
+                }
+            }
         } else if act == CLICK_DROP && !ps.is_empty() {
             let dn: i32 = if aux != 0u8 { ps.count } else { 1i32 }
             let ds: SavedStack = ps.with_count(dn)
             let rem: SavedStack = ps.with_count(ps.count - dn)
+            let orig_ps: SavedStack = ps.clone_stack()
             if write_player_slot(player_id, ps_idx, mut rem) {
                 let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
-                let _ = marrow.WorldWrite.drop_item_ex(marrow.WorldRead.player_dim(player_id),
-                    marrow.Vec3d { x: pp.x, y: pp.y + 1.0f64, z: pp.z },
-                    marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, saved_to_live(mut ds), 40i32)
+                let pdim: i32 = marrow.WorldRead.player_dim(player_id)
+                let dsh: marrow.StackHandle = saved_to_live(mut ds)
+                let dropped: bool = stack_meta_id(dsh) != marrow.META_ID_INVALID
+                    && marrow.WorldWrite.drop_item_ex(pdim,
+                        marrow.Vec3d { x: pp.x, y: pp.y + 1.0f64, z: pp.z },
+                        marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, dsh, 40i32)
+                if !dropped && !write_player_slot(player_id, ps_idx, mut orig_ps) {
+                    let dp: DimPos = dpos(pdim, std.f64.floor(pp.x).to_i32(), std.f64.floor(pp.y).to_i32(), std.f64.floor(pp.z).to_i32())
+                    srv.world.pending_drops.push((dp, move ds))
+                }
             }
         } else if act == CLICK_SHIFT && !ps.is_empty() {
             if loc.kind == .Router {
@@ -1186,6 +1202,7 @@ priv fn handle_slot_click(
                     if changed {
                         let _ = write_player_slot(player_id, ps_idx, mut ps)
                         let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, srv.cfg, srv.world.global_tick)
+                        if !r.overrides_applied { apply_router_overrides(mut rc, mut r) }
                         if st_ch { router_sync_blockstate(mut rc, r) }
                         if camo_ch {
                             let me: Vec<MimicEntry> = Vec.new<MimicEntry>()
@@ -1288,6 +1305,7 @@ priv fn handle_slot_click(
                 r.rev += 1u64
                 if recompile {
                     let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, srv.cfg, srv.world.global_tick)
+                    if !r.overrides_applied { apply_router_overrides(mut rc, mut r) }
                     if st_ch { router_sync_blockstate(mut rc, r) }
                     if camo_ch {
                         let me: Vec<MimicEntry> = Vec.new<MimicEntry>()

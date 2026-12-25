@@ -67,6 +67,8 @@ priv fn t_setup_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
     marrow.sim_add_tag(sim, id_hash_str("minecraft:planks"), resource.key_from_bits(id_hash_str("minecraft:oak_planks")))
     marrow.sim_add_tag(sim, id_hash_str("minecraft:planks"), resource.key_from_bits(id_hash_str("minecraft:birch_planks")))
     marrow.sim_add_tag(sim, mr_hash("camo_blacklist"), resource.key_from_bits(id_hash_str("minecraft:bedrock")))
+    marrow.sim_set_fluid_block(sim, id_hash_str("minecraft:water"), T_WATER_SRC, id_hash_str("minecraft:water_bucket"))
+    marrow.sim_set_fluid_block(sim, id_hash_str("minecraft:lava"), T_LAVA_SRC, id_hash_str("minecraft:lava_bucket"))
 }
 
 priv fn make_mod_stack(ids: IdCache, mk: ModuleKind, md: ModuleData) -> SavedStack {
@@ -445,8 +447,8 @@ test "simhost_modules_routing_filters_fluid_energy_extruder2_recipes" {
         assert src.rs_weak[DIR_NORTH.to_u64()] == 11u8 && src.rs_strong[DIR_NORTH.to_u64()] == 11u8
         assert src.buffer.count == 2i32 // Void skipped because Detector terminated!
 
-        // 5. Fluid Mk1 pickup water source & waterlogged slab -> pour back.
-        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 0i32, T_SLAB_WET)
+        // 5. Fluid Mk1 pickup water source -> pour back via fluid_pickup_block / fluid_place_block.
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 0i32, T_WATER_SRC)
         src.modules[0u64] = SavedStack.empty()
         src.modules[1u64] = SavedStack.empty()
         let fm: ModuleData = ModuleData.default()
@@ -457,12 +459,12 @@ test "simhost_modules_routing_filters_fluid_energy_extruder2_recipes" {
         let _ = router_compile(mut src, ids, cfg, 0u64)
         execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
         assert src.buffer.item_hash == ids.water_bucket
-        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_SLAB_DRY
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_AIR
         fm.params.fluid_dir = .FromRouter
         src.modules[0u64] = make_mod_stack(ids, .Fluid1, fm)
         execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
         assert src.buffer.item_hash == ids.bucket
-        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_SLAB_WET
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_WATER_SRC
 
         // 6. Energy Distributor push & pull between sibling routers.
         if w.routers.remove(p_d2) is .Some(d2) {
@@ -480,7 +482,7 @@ test "simhost_modules_routing_filters_fluid_energy_extruder2_recipes" {
         assert src.energy == 4_000i64 // capped by 1,000 FE/t
         if w.routers.get_view(p_d2) is .Some(d2v) { assert d2v.energy == 1_000i64 } else { assert false }
 
-        // 7. Player Module strictly owner-only (wrong UUID refused, right UUID pushes, Ender fails closed).
+        // 7. Player Module strictly owner-only (wrong UUID refused, right UUID pushes to Ender & Main).
         let pm: ModuleData = ModuleData.default()
         pm.params.player_dir = .FromRouter
         pm.params.player_section = .Main
@@ -489,11 +491,18 @@ test "simhost_modules_routing_filters_fluid_energy_extruder2_recipes" {
         src.modules[0u64] = make_mod_stack(ids, .Player, pm)
         execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
         assert src.buffer.count == 3i32
+        let ec0: [marrow.ContainerSlot; 0] = []
+        let _ = marrow.sim_set_player_ender_chest(sim, 1u32, ec0)
         pm.owner = OwnerInfo { uuid: p1_uuid, name: "P1" }
         pm.params.player_section = .Ender
         src.modules[0u64] = make_mod_stack(ids, .Player, pm)
         execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
-        assert src.buffer.count == 3i32 // Ender fails closed pending GAP-MR-02
+        assert src.buffer.count == 2i32 // pushed 1 into Ender Chest!
+        pm.params.player_dir = .ToRouter
+        src.modules[0u64] = make_mod_stack(ids, .Player, pm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 3i32 // pulled 1 back from Ender Chest!
+        pm.params.player_dir = .FromRouter
         pm.params.player_section = .Main
         src.modules[0u64] = make_mod_stack(ids, .Player, pm)
         execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
@@ -705,7 +714,7 @@ test "simhost_filters_crossdim_energy_and_nether_fluid" {
         execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
         assert src.buffer.count == 1i32 && beams.len() == 1u64 && beams[0u64].fade
 
-        // Creative module generates configured items; Dropper/Flinger drops; Breaker fails closed.
+        // Creative module generates configured items; Dropper/Flinger drops; Breaker breaks stone & refuses bedrock.
         let cm: ModuleData = ModuleData.default()
         cm.filter[0u64] = SavedStack.plain(oak, 1i32)
         src.buffer = SavedStack.empty()
@@ -725,9 +734,12 @@ test "simhost_filters_crossdim_energy_and_nether_fluid" {
         bm.params.facing = .Up
         src.modules[0u64] = make_mod_stack(ids, .Breaker, bm)
         execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
-        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_STONE // fails closed, never voids!
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_AIR
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 0i32, T_BEDROCK)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_BEDROCK
 
-        // Fluid Mk1 pouring water in the Nether evaporates (empties bucket, leaves air).
+        // Fluid Mk1 pouring water via fluid_place_block (live MC 26.4.1 checks WATER_EVAPORATES; SimHost returns FLUID_PLACE_PLACED).
         let nr: RouterNode = RouterNode.new(dpos(-1i32, 5i32, 64i32, 5i32), DIR_NORTH)
         nr.buffer = SavedStack.plain(ids.water_bucket, 1i32)
         let nfm: ModuleData = ModuleData.default()
@@ -736,7 +748,7 @@ test "simhost_filters_crossdim_energy_and_nether_fluid" {
         nr.modules[0u64] = make_mod_stack(ids, .Fluid1, nfm)
         execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut nr, false, mut beams, mut mimics)
         assert nr.buffer.item_hash == ids.bucket
-        assert marrow.WorldRead.get_block(-1i32, 5i32, 65i32, 5i32) == T_AIR
+        assert marrow.WorldRead.get_block(-1i32, 5i32, 65i32, 5i32) == T_WATER_SRC
 
         // Buffer item energy charging/draining via canonical marrow:energy.
         let er: RouterNode = RouterNode.new(dpos(0i32, 8i32, 64i32, 0i32), DIR_NORTH)
@@ -815,6 +827,459 @@ test "simhost_session_anti_exploit_and_refund" {
         while k < RATE_MAX_PER_SEC { assert rate_allow(mut rb, 5u64); k += 1u32 }
         assert !rate_allow(mut rb, 5u64)
         assert rate_allow(mut rb, 25u64)
+    }
+    marrow.sim_close(move sim)
+}
+
+priv fn t_near(a: f64, b: f64) -> bool {
+    let d: f64 = if a > b { a - b } else { b - a }
+    d < 0.05f64
+}
+
+test "parity_yaw_and_atan2_zero_alloc" {
+    assert yaw_from_facing(DIR_SOUTH) == 0.0f32
+    assert yaw_from_facing(DIR_WEST) == 90.0f32
+    assert yaw_from_facing(DIR_NORTH) == 180.0f32
+    assert yaw_from_facing(DIR_EAST) == -90.0f32
+    assert yaw_from_facing(DIR_UP) == 0.0f32
+    assert yaw_from_facing(DIR_DOWN) == 0.0f32
+
+    assert t_near(atan2_deg(0.0f64, 1.0f64), 0.0f64)
+    assert t_near(atan2_deg(1.0f64, 0.0f64), 90.0f64)
+    assert t_near(atan2_deg(0.0f64, -1.0f64), 180.0f64)
+    assert t_near(atan2_deg(-1.0f64, 0.0f64), -90.0f64)
+    assert t_near(atan2_deg(1.0f64, 1.0f64), 45.0f64)
+    assert t_near(atan2_deg(-1.0f64, -1.0f64), -135.0f64)
+    assert t_near(atan2_deg(0.0f64, 0.0f64), 0.0f64)
+}
+
+test "parity_breaker_placer_extruder1_and_ender_chest" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let empty_ec: [marrow.ContainerSlot; 0] = []
+    let _ = marrow.sim_set_player_ender_chest(sim, 1u32, empty_ec)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, -1i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
+
+    let stone_pick: u64 = id_hash_str("minecraft:stone_pickaxe")
+    let dia_pick: u64 = id_hash_str("minecraft:diamond_pickaxe")
+    let diamond: u64 = id_hash_str("minecraft:diamond")
+    let cobble: u64 = id_hash_str("minecraft:cobblestone")
+    let stairs_h: u64 = id_hash_str("minecraft:oak_stairs")
+    let obsidian_h: u64 = id_hash_str("minecraft:obsidian")
+    let gold: u64 = id_hash_str("minecraft:gold_ingot")
+    let t_ore: u32 = 20u32
+    let t_obs: u32 = 21u32
+    let t_stairs: u32 = 22u32
+    let t_cmd: u32 = 23u32
+    let solid: u32 = marrow.BLOCK_FULL_CUBE | marrow.BLOCK_OCCLUDES | marrow.BLOCK_SOLID_RENDER
+    t_reg(sim, t_ore, "minecraft:diamond_ore", "minecraft:diamond_ore", "minecraft:diamond_ore", true, solid | marrow.BLOCK_NEEDS_TOOL, 3.0f32)
+    t_reg(sim, t_obs, "minecraft:obsidian", "minecraft:obsidian", "minecraft:obsidian", true, solid | marrow.BLOCK_NEEDS_TOOL, 50.0f32)
+    t_reg(sim, t_stairs, "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]", "minecraft:oak_stairs", "minecraft:oak_stairs", true, 0u32, 2.0f32)
+    t_reg(sim, t_cmd, "minecraft:command_block[conditional=false,facing=north]", "minecraft:command_block", "minecraft:command_block", true, solid, 0.0f32)
+
+    // Stone pick cannot harvest obsidian; diamond pick can.
+    marrow.sim_set_tool_check_for(sim, stone_pick, t_obs, marrow.TOOL_CHECK_KNOWN | marrow.TOOL_CHECK_NEEDS_TOOL)
+    marrow.sim_set_tool_check_for(sim, dia_pick, t_obs, marrow.TOOL_CHECK_KNOWN | marrow.TOOL_CHECK_NEEDS_TOOL | marrow.TOOL_CHECK_CAN_HARVEST | marrow.TOOL_CHECK_ITEM_CORRECT)
+    marrow.sim_set_tool_check_for(sim, dia_pick, t_ore, marrow.TOOL_CHECK_KNOWN | marrow.TOOL_CHECK_NEEDS_TOOL | marrow.TOOL_CHECK_CAN_HARVEST | marrow.TOOL_CHECK_ITEM_CORRECT)
+    let ore_drops: [marrow.LootStack; 2] = [
+        marrow.LootStack { item_hash: diamond, count: 3u32, meta_id: 0u32 },
+        marrow.LootStack { item_hash: cobble, count: 1u32, meta_id: 0u32 },
+    ]
+    marrow.sim_set_roll_block_loot(sim, t_ore, false, ore_drops)
+    let obs_drops: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: obsidian_h, count: 1u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, t_obs, false, obs_drops)
+    let st_drops: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: stairs_h, count: 1u32, meta_id: 0u32 }]
+    marrow.sim_set_roll_block_loot(sim, t_stairs, false, st_drops)
+
+    provide { marrow.SimHost(sim) } {
+        let p1_uuid: Uuid128 = match marrow.WorldRead.player_uuid(1u32) {
+            .Some((hi, lo)) => Uuid128 { hi: hi, lo: lo },
+            .None => UUID_NIL,
+        }
+        let ids: IdCache = IdCache.new()
+        let cfg: MrConfig = MrConfig.default()
+        let rc: RegistryCache = RegistryCache.new()
+        rc.items_loaded = true
+        let w: MrWorld = MrWorld.new()
+        let rng: u64 = 777u64
+        let beams: Vec<BeamEvent> = Vec.new<BeamEvent>()
+        let mimics: Vec<MimicEntry> = Vec.new<MimicEntry>()
+        let rp: DimPos = dpos(0i32, 0i32, 64i32, 0i32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, T_ROUTER_N)
+        let r: RouterNode = RouterNode.new(rp, DIR_NORTH)
+        r.owner = OwnerInfo { uuid: p1_uuid, name: "P1" }
+
+        // 1. Breaker refuses bedrock, command_block, and wrong-tier obsidian (default stone pick).
+        let bm: ModuleData = ModuleData.default()
+        bm.params.facing = .Front // NORTH -> (0, 64, -1)
+        r.modules[0u64] = make_mod_stack(ids, .Breaker, bm)
+        let _ = router_compile(mut r, ids, cfg, 0u64)
+
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, T_BEDROCK)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, -1i32) == T_BEDROCK
+
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, t_cmd)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, -1i32) == t_cmd
+
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, t_obs)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, -1i32) == t_obs
+
+        // 2. Breaker with diamond pick breaks obsidian -> buffer; then diamond_ore -> 3 diamonds to buffer, 1 cobble overflow dropped + XP!
+        bm.pickaxe = SavedStack.plain(dia_pick, 1i32)
+        r.modules[0u64] = make_mod_stack(ids, .Breaker, bm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, -1i32) == T_AIR
+        assert r.buffer.item_hash == obsidian_h && r.buffer.count == 1i32
+
+        r.buffer = SavedStack.empty()
+        // Drop-filter whitelist mismatch leaves ore untouched!
+        bm.params.flags.white_list = true
+        bm.filter[0u64] = SavedStack.plain(gold, 1i32)
+        r.modules[0u64] = make_mod_stack(ids, .Breaker, bm)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, t_ore)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, -1i32) == t_ore
+
+        // Matching drop filter breaks ore, puts 3 diamonds in buffer, drops 1 cobble, calls spawnAfterBreak(drop_xp=true).
+        bm.filter[0u64] = SavedStack.plain(diamond, 1i32)
+        r.modules[0u64] = make_mod_stack(ids, .Breaker, bm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, -1i32) == T_AIR
+        assert r.buffer.item_hash == diamond && r.buffer.count == 3i32
+        let (xp_calls, drop_cnt): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(sim, |mut st: marrow.SimState| {
+            let last_ok: bool = st.automation.spawn_after_break_calls.len() == 2u64
+                && st.automation.spawn_after_break_calls[1u64].drop_xp
+                && st.automation.spawn_after_break_calls[1u64].tool_item_hash == dia_pick
+            assert last_ok
+            (st.automation.spawn_after_break_calls.len(), st.ei.drops.len())
+        })
+        assert xp_calls == 2u64 && drop_cnt == 1u64
+
+        // 3. Breaker on template_frame yields zero drops (strict anti-dupe).
+        r.buffer = SavedStack.empty()
+        bm.params.flags.white_list = false
+        bm.filter[0u64] = SavedStack.empty()
+        r.modules[0u64] = make_mod_stack(ids, .Breaker, bm)
+        let fp: DimPos = dpos(0i32, 0i32, 64i32, -1i32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, T_FRAME)
+        let _ = w.frames.insert(fp, TemplateFrameNode { pos: fp, camo_state: "minecraft:oak_planks", extended_mimic: true })
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, -1i32) == T_AIR
+        assert !w.frames.contains(fp) && r.buffer.is_empty()
+
+        // 4. Placer uses SYNTH_FLAG_BLOCK_ITEM_ONLY with exact yaw=180 (NORTH), refuses solid target, returns remainder!
+        let pl: ModuleData = ModuleData.default()
+        pl.params.facing = .Front
+        r.modules[0u64] = make_mod_stack(ids, .Placer, pl)
+        r.buffer = SavedStack.plain(stairs_h, 2i32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, T_STONE)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.buffer.count == 2i32 // did not place 2 blocks away!
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, T_AIR)
+        let no_ov: [marrow.StackHandle; 0] = []
+        marrow.sim_set_next_synth_reply(sim, marrow.SyntheticActResult {
+            status: marrow.SYNTH_STATUS_CONSUMED,
+            main_hand: marrow.stack_handle_empty(),
+            overflow_count: 0u32,
+            placed_state_id: t_stairs,
+        }, no_ov)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.buffer.count == 1i32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.automation.synth_calls.len() == 1u64
+            let req: marrow.SyntheticActReq = st.automation.synth_calls[0u64]
+            assert req.kind == marrow.SYNTH_ACT_USE_ON_BLOCK
+            assert (req.flags & marrow.SYNTH_FLAG_BLOCK_ITEM_ONLY) != 0u32
+            assert req.yaw == 180.0f32 && req.hit_face == DIR_NORTH
+        })
+
+        // 5. Extruder Mk1 extend + solid retract (returns stairs to buffer!).
+        let ex1: ModuleData = ModuleData.default()
+        ex1.params.facing = .Front
+        ex1.params.redstone = .Low
+        ex1.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.Redstone).to_u64()], 1i32)
+        ex1.pickaxe = SavedStack.plain(dia_pick, 1i32)
+        r.modules[0u64] = make_mod_stack(ids, .Extruder1, ex1)
+        marrow.sim_set_next_synth_reply(sim, marrow.SyntheticActResult {
+            status: marrow.SYNTH_STATUS_CONSUMED,
+            main_hand: marrow.stack_handle_empty(),
+            overflow_count: 0u32,
+            placed_state_id: t_stairs,
+        }, no_ov)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.ext_dist[DIR_NORTH.to_u64()] == 1i32 && r.buffer.is_empty()
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, t_stairs)
+        ex1.params.redstone = .Always // unpowered -> retract!
+        r.modules[0u64] = make_mod_stack(ids, .Extruder1, ex1)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.ext_dist[DIR_NORTH.to_u64()] == 0i32
+        assert marrow.WorldRead.get_block(0i32, 0i32, 64i32, -1i32) == T_AIR
+        assert r.buffer.item_hash == stairs_h && r.buffer.count == 1i32
+
+        // 6. Player Module Ender Chest: push with regulator + pull (negative moved sign!) + wrong-owner refusal.
+        let pm: ModuleData = ModuleData.default()
+        pm.params.player_section = .Ender
+        pm.params.player_dir = .FromRouter
+        pm.params.regulator = 2i32
+        pm.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.Regulator).to_u64()], 1i32)
+        pm.augments[1u64] = SavedStack.plain(ids.augments[augment_to_u8(.Stack).to_u64()], 2i32) // ipt = 4
+        pm.owner = OwnerInfo { uuid: Uuid128 { hi: 42u64, lo: 42u64 }, name: "Stranger" }
+        r.buffer = SavedStack.plain(gold, 5i32)
+        r.modules[0u64] = make_mod_stack(ids, .Player, pm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.buffer.count == 5i32 // stranger refused
+
+        pm.owner = OwnerInfo { uuid: p1_uuid, name: "P1" }
+        r.modules[0u64] = make_mod_stack(ids, .Player, pm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.buffer.count == 3i32 // capped at regulator=2 in Ender Chest!
+
+        pm.params.player_dir = .ToRouter
+        pm.params.regulator = 1i32
+        r.modules[0u64] = make_mod_stack(ids, .Player, pm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.buffer.count == 4i32 // pulled 1 (leaving 1 in Ender Chest)!
+    }
+    marrow.sim_close(move sim)
+}
+
+test "parity_activator_vacuum_blast_camo_and_mimic" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    t_setup_sim(sim)
+    let p1_eid: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: -2.0f64 })
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, -1i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
+    marrow.sim_add_tag(sim, mr_hash("activator_interact_blacklist"), resource.key_from_bits(id_hash_str("minecraft:villager")))
+
+    let t_glow: u32 = 30u32
+    let t_frame15: u32 = 31u32
+    let t_acid: u32 = 32u32
+    let solid: u32 = marrow.BLOCK_FULL_CUBE | marrow.BLOCK_OCCLUDES | marrow.BLOCK_SOLID_RENDER
+    t_reg(sim, t_glow, "minecraft:glowstone", "minecraft:glowstone", "minecraft:glowstone", true, solid, 0.3f32)
+    t_reg(sim, t_frame15, "modularrouters:template_frame[light=15]", "modularrouters:template_frame", "", false, marrow.BLOCK_FULL_CUBE, 0.0f32)
+    t_reg(sim, t_acid, "testmod:acid[level=0]", "testmod:acid", "", true, marrow.BLOCK_FLUID_ANY | marrow.BLOCK_FLUID_SOURCE | marrow.BLOCK_REPLACEABLE, 100.0f32)
+    marrow.sim_set_block_meta(sim, t_glow, .Some(marrow.BlockMeta {
+        block_hash: id_hash_str("minecraft:glowstone"),
+        block_item_hash: id_hash_str("minecraft:glowstone"),
+        clone_item_hash: id_hash_str("minecraft:glowstone"),
+        fluid_hash: 0u64,
+        fluid_bucket_hash: 0u64,
+        host_state_id: t_glow,
+        light_emission: 15u8,
+        flags: 0u8,
+        map_color_id: 0u8,
+    }))
+    let acid_f: u64 = id_hash_str("testmod:acid")
+    let acid_b: u64 = id_hash_str("testmod:acid_bucket")
+    marrow.sim_set_fluid_block(sim, acid_f, t_acid, acid_b)
+
+    provide { marrow.SimHost(sim) } {
+        let p1_uuid: Uuid128 = match marrow.WorldRead.player_uuid(1u32) {
+            .Some((hi, lo)) => Uuid128 { hi: hi, lo: lo },
+            .None => UUID_NIL,
+        }
+        marrow.sim_set_entity_uuid(sim, p1_eid, .Some((p1_uuid.hi, p1_uuid.lo)))
+        marrow.sim_set_entity_flags(sim, p1_eid, marrow.ENTITY_FLAG_LIVING)
+        let p1_ed: marrow.EntityDetails = marrow.entity_details_empty()
+        p1_ed.flags = marrow.ED_FLAG_LIVING | marrow.ED_FLAG_IS_PLAYER
+        marrow.sim_set_entity_details(sim, p1_eid, .Some(p1_ed))
+
+        let ids: IdCache = IdCache.new()
+        let cfg: MrConfig = MrConfig.default()
+        let rc: RegistryCache = RegistryCache.new()
+        rc.items_loaded = true
+        let w: MrWorld = MrWorld.new()
+        let rng: u64 = 999u64
+        let beams: Vec<BeamEvent> = Vec.new<BeamEvent>()
+        let mimics: Vec<MimicEntry> = Vec.new<MimicEntry>()
+        let rp: DimPos = dpos(0i32, 0i32, 64i32, 0i32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, T_ROUTER_N)
+        let r: RouterNode = RouterNode.new(rp, DIR_NORTH)
+        r.owner = OwnerInfo { uuid: p1_uuid, name: "P1" }
+
+        // 1. Blast Upgrade (20000f + NO_ENTITY_DESTROY) & Camouflage (IMITATE_SHAPE | COLLISION_SHAPE), then clear!
+        r.upgrades[0u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Blast).to_u64()], 1i32)
+        let camo_st: SavedStack = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Camouflage).to_u64()], 1i32)
+        let cud: UpgradeData = UpgradeData.default()
+        cud.camo_state = "minecraft:oak_slab[type=bottom,waterlogged=false]"
+        assert write_upgrade_to_saved(mut camo_st, cud)
+        r.upgrades[1u64] = camo_st
+        let _ = router_compile(mut r, ids, cfg, 0u64)
+        apply_router_overrides(mut rc, mut r)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.block_policy.blast_overrides.len() == 1u64
+            assert st.block_policy.blast_overrides[0u64].resistance == 20_000.0f32
+            assert st.block_policy.blast_overrides[0u64].flags == marrow.BLAST_FLAG_NO_ENTITY_DESTROY
+            assert st.fluid_block.imitates.len() == 1u64
+            assert st.fluid_block.imitates[0u64].flags == (marrow.IMITATE_SHAPE | marrow.IMITATE_COLLISION_SHAPE)
+        })
+        r.upgrades[0u64] = SavedStack.empty()
+        let _ = router_compile(mut r, ids, cfg, 0u64)
+        assert !r.overrides_applied
+        apply_router_overrides(mut rc, mut r)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.block_policy.blast_overrides.is_empty()
+        })
+
+        // 2. Template frame with Mimic Augment sets full IMITATE_* flags, light=15, and respects ED_FLAG_PISTON_IGNORE!
+        let ign: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:armor_stand", 0i32, marrow.Vec3d { x: -0.5f64, y: 64.0f64, z: 0.5f64 }, 0.25f32, 1.0f32, 1.0f32)
+        let ign_ed: marrow.EntityDetails = marrow.entity_details_empty()
+        ign_ed.flags = marrow.ED_FLAG_PISTON_IGNORE
+        marrow.sim_set_entity_details(sim, ign, .Some(ign_ed))
+        let push_e: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:cow", 0i32, marrow.Vec3d { x: -0.5f64, y: 64.0f64, z: 0.5f64 }, 0.25f32, 1.0f32, 10.0f32)
+        let ex2: ModuleData = ModuleData.default()
+        ex2.params.facing = .Right // WEST (-1, 64, 0)
+        ex2.params.redstone = .Low
+        ex2.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.Redstone).to_u64()], 1i32)
+        ex2.augments[1u64] = SavedStack.plain(ids.augments[augment_to_u8(.Mimic).to_u64()], 1i32)
+        ex2.template[0u64] = SavedStack.plain(id_hash_str("minecraft:glowstone"), 1i32)
+        r.modules[0u64] = make_mod_stack(ids, .Extruder2, ex2)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, -1i32, 64i32, 0i32) == t_frame15
+        if marrow.WorldRead.entity_get(ign) is .Some(ii) { assert ii.vel.x == 0.0f64 } else { assert false }
+        if marrow.WorldRead.entity_get(push_e) is .Some(pi) { assert pi.vel.x < -0.4f64 } else { assert false }
+        let want_fl: u32 = marrow.IMITATE_CLONE_ITEM | marrow.IMITATE_CLONE_GHOST_SUFFIX
+            | marrow.IMITATE_SHAPE | marrow.IMITATE_COLLISION_SHAPE
+            | marrow.IMITATE_DESTROY_PROGRESS | marrow.IMITATE_EXPLOSION_RESISTANCE | marrow.IMITATE_REDSTONE
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            let found: bool = false
+            let i: u64 = 0u64
+            while i < st.fluid_block.imitates.len() {
+                let im: marrow.SimBlockImitate = st.fluid_block.imitates[i]
+                if im.x == -1i32 && im.y == 64i32 && im.z == 0i32 {
+                    assert im.flags == want_fl
+                    found = true
+                }
+                i += 1u64
+            }
+            assert found
+        })
+
+        // 3. Modded fluid pickup into empty bucket via fluid_pickup_block!
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 0i32, t_acid)
+        let fm: ModuleData = ModuleData.default()
+        fm.params.facing = .Up
+        fm.params.fluid_dir = .ToRouter
+        r.modules[0u64] = make_mod_stack(ids, .Fluid1, fm)
+        r.buffer = SavedStack.plain(ids.bucket, 1i32)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.buffer.item_hash == acid_b
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_AIR
+
+        // 4. Vacuum respects ED_FLAG_PICKUP_DELAY unless Fast Pickup Augment is installed!
+        let iron: u64 = id_hash_str("minecraft:iron_ingot")
+        let ie: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:item", 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 0.5f64 }, 0.25f32, 0.25f32, 1.0f32)
+        marrow.sim_set_entity_item(sim, ie, 0u8, make_stack_handle(iron, 1i64, 0u32))
+        let ed: marrow.EntityDetails = marrow.entity_details_empty()
+        ed.flags = marrow.ED_FLAG_PICKUP_DELAY
+        marrow.sim_set_entity_details(sim, ie, .Some(ed))
+        r.buffer = SavedStack.empty()
+        let vm: ModuleData = ModuleData.default()
+        vm.params.facing = .None
+        r.modules[0u64] = make_mod_stack(ids, .Vacuum, vm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.buffer.is_empty() // skipped due to pickup delay!
+        vm.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.FastPickup).to_u64()], 1i32)
+        r.modules[0u64] = make_mod_stack(ids, .Vacuum, vm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.buffer.item_hash == iron && r.buffer.count == 1i32
+
+        // 5. Activator: ItemOrBlock sneak + overflow drop, SYNTH_STATUS_THREW session blacklist,
+        //    UseItemOnEntity skips blacklisted villager, AttackEntity skips Security-permitted player!
+        let act: ModuleData = ModuleData.default()
+        act.params.facing = .Front // NORTH
+        act.params.act_action = .ItemOrBlock
+        act.params.act_sneak = true
+        r.modules[0u64] = make_mod_stack(ids, .Activator, act)
+        r.buffer = SavedStack.plain(ids.bucket, 2i32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, T_STONE)
+        let ov1: [marrow.StackHandle; 1] = [make_stack_handle(ids.milk_bucket, 1i64, 0u32)]
+        marrow.sim_set_next_synth_reply(sim, marrow.SyntheticActResult {
+            status: marrow.SYNTH_STATUS_CONSUMED,
+            main_hand: make_stack_handle(ids.bucket, 1i64, 0u32),
+            overflow_count: 1u32,
+            placed_state_id: T_STONE,
+        }, ov1)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.buffer.item_hash == ids.bucket && r.buffer.count == 1i32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            assert st.ei.drops.len() == 1u64
+            let req: marrow.SyntheticActReq = st.automation.synth_calls[0u64]
+            assert (req.flags & (marrow.SYNTH_FLAG_FALLBACK_USE_ITEM | marrow.SYNTH_FLAG_SNEAKING))
+                == (marrow.SYNTH_FLAG_FALLBACK_USE_ITEM | marrow.SYNTH_FLAG_SNEAKING)
+        })
+
+        // SYNTH_STATUS_THREW blacklists item for the session.
+        let no_ov: [marrow.StackHandle; 0] = []
+        marrow.sim_set_next_synth_reply(sim, marrow.SyntheticActResult {
+            status: marrow.SYNTH_STATUS_THREW,
+            main_hand: make_stack_handle(ids.bucket, 1i64, 0u32),
+            overflow_count: 0u32,
+            placed_state_id: 0u32,
+        }, no_ov)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert w.act_item_blacklist.contains(ids.bucket)
+        let before_n: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| st.automation.synth_calls.len())
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        let after_n: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| st.automation.synth_calls.len())
+        assert before_n == after_n // blacklisted item never re-invoked!
+
+        // AttackEntity with Security Upgrade skips permitted owner P1!
+        r.buffer = SavedStack.empty()
+        r.upgrades[2u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Security).to_u64()], 1i32)
+        r.upgrades[3u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Energy).to_u64()], 1i32)
+        act.params.act_action = .AttackEntity
+        r.modules[0u64] = make_mod_stack(ids, .Activator, act)
+        let _ = router_compile(mut r, ids, cfg, 0u64)
+        r.energy = 1_000i64
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        let after_sec: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| st.automation.synth_calls.len())
+        assert after_sec == after_n && r.energy == 1_000i64
+
+        // AttackEntity hits a closer zombie, charging 150 FE and setting SYNTH_FLAG_FULL_COOLDOWN!
+        let zom: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:zombie", 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: -1.2f64 }, 0.3f32, 1.95f32, 20.0f32)
+        marrow.sim_set_entity_flags(sim, zom, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_HOSTILE)
+        marrow.sim_set_next_synth_reply(sim, marrow.SyntheticActResult {
+            status: marrow.SYNTH_STATUS_CONSUMED,
+            main_hand: marrow.stack_handle_empty(),
+            overflow_count: 0u32,
+            placed_state_id: 0u32,
+        }, no_ov)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        assert r.energy == 850i64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            let last: marrow.SyntheticActReq = st.automation.synth_calls[st.automation.synth_calls.len() - 1u64]
+            assert last.kind == marrow.SYNTH_ACT_ATTACK_ENTITY
+            assert last.target_entity.bits == zom.bits
+            assert (last.flags & marrow.SYNTH_FLAG_FULL_COOLDOWN) != 0u32
+        })
+
+        // UseItemOnEntity skips blacklisted villager and targets the sheep instead!
+        let _vil: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:villager", 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 1.2f64 }, 0.3f32, 1.95f32, 20.0f32)
+        let shp: ai.EntityId = marrow.sim_add_entity(sim, "minecraft:sheep", 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 }, 0.45f32, 1.3f32, 8.0f32)
+        act.params.facing = .Back // SOUTH (+Z)
+        act.params.act_action = .UseItemOnEntity
+        act.params.act_entity_mode = .Nearest
+        r.modules[0u64] = make_mod_stack(ids, .Activator, act)
+        marrow.sim_set_next_synth_reply(sim, marrow.SyntheticActResult {
+            status: marrow.SYNTH_STATUS_CONSUMED,
+            main_hand: marrow.stack_handle_empty(),
+            overflow_count: 0u32,
+            placed_state_id: 0u32,
+        }, no_ov)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams, mut mimics)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            let last: marrow.SyntheticActReq = st.automation.synth_calls[st.automation.synth_calls.len() - 1u64]
+            assert last.kind == marrow.SYNTH_ACT_INTERACT_ENTITY
+            assert last.target_entity.bits == shp.bits
+        })
     }
     marrow.sim_close(move sim)
 }

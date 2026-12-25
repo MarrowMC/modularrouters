@@ -827,7 +827,7 @@ priv fn draw_module_screen(
             let al: str = match p.act_action { .ItemOrBlock => "Use Blk", .UseItemOnEntity => "Use Ent", .AttackEntity => "Attack" }
             let (c1, _, h1): (bool, bool, bool) = mini_btn("mr.m.aa", al, false, true, marrow.rect(cx0, dy0, cw, 16.0f32))
             if c1 { p.act_action = act_action_from_u8((act_action_to_u8(p.act_action) + 1u8) % 3u8); p_changed = true }
-            if h1 { tip_set(mut tip, "Action: ${al}", "General fake-player pending core") }
+            if h1 { tip_set(mut tip, "Action: ${al}", "Click to cycle") }
             if p.act_action == .ItemOrBlock {
                 let ll: str = match p.act_look { .Level => "Level", .Above => "Above", .Below => "Below" }
                 let (c2, _, h2): (bool, bool, bool) = mini_btn("mr.m.al2", ll, false, true, marrow.rect(cx0, dy0 + 19.0f32, cw, 16.0f32))
@@ -933,7 +933,7 @@ priv fn draw_module_screen(
             let sl: str = match p.player_section { .Main => "Main", .MainNoHotbar => "NoBar", .Armor => "Armor", .Offhand => "Offhand", .Ender => "Ender" }
             let (c2, _, h2): (bool, bool, bool) = mini_btn("mr.m.ps", sl, false, true, marrow.rect(cx0, dy0 + 28.0f32, cw, 16.0f32))
             if c2 { p.player_section = player_sect_from_u8((player_sect_to_u8(p.player_section) + 1u8) % 5u8); p_changed = true }
-            if h2 { tip_set(mut tip, "Section: ${sl}", if p.player_section == .Ender { "Ender Chest write pending core" } else { "Click to cycle" }) }
+            if h2 { tip_set(mut tip, "Section: ${sl}", "Click to cycle") }
         },
         .Vacuum => {
             if cs.snap.mod_data.augment_count(ids, .XpVacuum) > 0i32 {
@@ -1581,7 +1581,7 @@ pub fn build_mr_tooltip_lines(
             .Fluid => out.push(("+${cfg.mb_per_fluid_upgrade} mB/t (max ${cfg.fluid_max_rate} mB/t)", COL_GRAY)),
             .Energy => out.push(("+${fmt_commas(cfg.fe_per_energy_upgrade.to_i64())} FE, +${fmt_commas(cfg.fe_xfer_per_energy_upgrade.to_i64())} FE/t", COL_GRAY)),
             .Muffler => out.push(("1: Sound · 2: Particles · 3: Active glow", COL_GRAY)),
-            .Blast => out.push(("Explosion-proof router (pending core)", COL_GRAY)),
+            .Blast => out.push(("Immune to explosions and boss griefing", COL_GRAY)),
         }
         return out
     }

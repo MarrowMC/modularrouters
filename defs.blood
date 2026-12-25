@@ -21,6 +21,10 @@ pub const BLK_TEMPLATE_FRAME: str = "template_frame"
 
 /// Custom boolean `BlockState` property on `modular_router` (`can_emit`).
 pub const PROP_CAN_EMIT: str = "can_emit"
+/// Custom integer `BlockState` property on `template_frame` (`light`, `0..=15`).
+pub const PROP_LIGHT: str = "light"
+/// Explosion resistance applied by a Blast Upgrade (matches upstream `20000f`).
+pub const BLAST_UPGRADE_RESISTANCE: f32 = 20_000.0f32
 
 /// Sound event paths.
 pub const SND_ERROR: str = "error"
@@ -648,7 +652,7 @@ pub enum PlayerSection {
     Armor
     /// Offhand slot (`40`).
     Offhand
-    /// Ender Chest (`0..26`, pending `GAP-MR-02`).
+    /// Ender Chest (`0..26`, owner-only atomic transfer).
     Ender
 }
 
@@ -1642,12 +1646,28 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     )
     let _ = pack.set_block_sound(MOD_ID, BLK_ROUTER, .Metal)
     let r_ex: content.BlockExtras = content.block_extras_default()
-    r_ex.flags = content.MBLX_NEIGHBOR_EVENT
+    r_ex.flags = content.MBLX_NEIGHBOR_EVENT | content.MBLX_SIGNAL_SOURCE_PROP
     r_ex.push_reaction = content.PUSH_IMMOVEABLE
     let _ = pack.set_block_extras(MOD_ID, BLK_ROUTER, r_ex)
 
-    // 2. template_frame: no BlockItem, strength(0, 0), noOcclusion, zero drops, immovable.
-    pack.add_block(
+    // Custom integer property `light` (0..=15) on `template_frame` for Mimic Augment emission.
+    pack.add_state_prop(MOD_ID, PROP_LIGHT, "", content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_INT,
+        bit_width: 4u8,
+        value_count: 16u16,
+        min_val: 0i16,
+        default_val: 0u16,
+    })
+    let frame_props: [u64; 1] = [mr_hash(PROP_LIGHT)]
+
+    // 2. template_frame: no BlockItem, strength(0, 0), noOcclusion, zero drops, no mob spawn,
+    //    dynamic light=0..15, immovable.
+    pack.add_block_with_state_props(
         MOD_ID,
         BLK_TEMPLATE_FRAME,
         make_block_def(
@@ -1658,8 +1678,10 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
             0u16,
             0x707070u32,
         ),
+        frame_props,
     )
     let tf_ex: content.BlockExtras = content.block_extras_default()
+    tf_ex.flags = content.MBLX_NO_MOB_SPAWN | content.MBLX_LIGHT_FROM_PROP | content.MBLX_NO_LOOT_TABLE
     tf_ex.push_reaction = content.PUSH_IMMOVEABLE
     let _ = pack.set_block_extras(MOD_ID, BLK_TEMPLATE_FRAME, tf_ex)
 
