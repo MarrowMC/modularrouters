@@ -1,0 +1,1535 @@
+namespace modularrouters
+
+// Bounded little-endian binary codecs and canonical unwrapped `MCP1` item-data
+// helpers for `SavedStack`, `ModuleData`, `SmartFilterData`, `UpgradeData`,
+// `SavedRouterData`, `ResetRefund`, and `marrow:energy` / `marrow:fluid`.
+
+/// Wire magic for `ModuleData` (`"MRM1"`).
+priv const MAGIC_MODULE: u32 = 0x314D_524Du32
+/// Wire magic for `SmartFilterData` (`"MRF1"`).
+priv const MAGIC_FILTER: u32 = 0x3146_524Du32
+/// Wire magic for `UpgradeData` (`"MRU1"`).
+priv const MAGIC_UPGRADE: u32 = 0x3155_524Du32
+/// Wire magic for `SavedRouterData` (`"MRR1"`).
+priv const MAGIC_ROUTER: u32 = 0x3152_524Du32
+/// Wire magic for `ResetRefund` (`"MRX1"`).
+priv const MAGIC_REFUND: u32 = 0x3158_524Du32
+
+/// Maximum UTF-8 bytes for a stored filter string, block-state name, or block label.
+pub const MAX_STR_BYTES: u64 = 256u64
+/// Maximum UTF-8 bytes for a stored player display name.
+pub const MAX_PLAYER_NAME_BYTES: u64 = 64u64
+/// Maximum UTF-8 bytes for a stored canonical block-state string.
+pub const MAX_STATE_NAME_BYTES: u64 = 512u64
+/// Maximum raw `MCP1` bytes retained inside a nested `SavedStack` (64 KiB).
+pub const MAX_SAVED_MCP1_BYTES: u64 = 65_536u64
+/// Maximum `MCP1` bytes of a router buffer stack kept inline on a dropped router item.
+pub const MAX_INLINE_BUFFER_MCP1: u64 = 8_192u64
+
+/// Safe bounds-checked little-endian cursor over a byte slice.
+@derive(Copy)
+pub struct ByteCur {
+    /// Current byte offset.
+    pub pos: u64
+}
+
+/// Creates a `ByteCur` at offset 0.
+@budget(max_heap_allocs: 0)
+pub fn cur_new() -> ByteCur { ByteCur { pos: 0u64 } }
+
+/// Reads one `u8` from `src`.
+@budget(max_heap_allocs: 0)
+pub fn rd_u8(src: [u8], mut c: ByteCur) -> Option<u8> {
+    if c.pos + 1u64 > src.len() { return .None }
+    let v: u8 = src[c.pos]
+    c.pos += 1u64
+    .Some(v)
+}
+
+/// Reads one `bool` (`0` or `1`; rejects other values).
+@budget(max_heap_allocs: 0)
+pub fn rd_bool(src: [u8], mut c: ByteCur) -> Option<bool> {
+    let .Some(v) = rd_u8(src, mut c) else { return .None }
+    if v == 0u8 { .Some(false) } else if v == 1u8 { .Some(true) } else { .None }
+}
+
+/// Reads one little-endian `u16`.
+@budget(max_heap_allocs: 0)
+pub fn rd_u16(src: [u8], mut c: ByteCur) -> Option<u16> {
+    if c.pos + 2u64 > src.len() { return .None }
+    let v: u16 = wire.get_u16_le(src, c.pos)
+    c.pos += 2u64
+    .Some(v)
+}
+
+/// Reads one little-endian `u32`.
+@budget(max_heap_allocs: 0)
+pub fn rd_u32(src: [u8], mut c: ByteCur) -> Option<u32> {
+    if c.pos + 4u64 > src.len() { return .None }
+    let v: u32 = wire.get_u32_le(src, c.pos)
+    c.pos += 4u64
+    .Some(v)
+}
+
+/// Reads one little-endian `i32`.
+@budget(max_heap_allocs: 0)
+pub fn rd_i32(src: [u8], mut c: ByteCur) -> Option<i32> {
+    if c.pos + 4u64 > src.len() { return .None }
+    let v: i32 = wire.get_i32_le(src, c.pos)
+    c.pos += 4u64
+    .Some(v)
+}
+
+/// Reads one little-endian `u64`.
+@budget(max_heap_allocs: 0)
+pub fn rd_u64(src: [u8], mut c: ByteCur) -> Option<u64> {
+    if c.pos + 8u64 > src.len() { return .None }
+    let v: u64 = wire.get_u64_le(src, c.pos)
+    c.pos += 8u64
+    .Some(v)
+}
+
+/// Reads one little-endian `i64`.
+@budget(max_heap_allocs: 0)
+pub fn rd_i64(src: [u8], mut c: ByteCur) -> Option<i64> {
+    if c.pos + 8u64 > src.len() { return .None }
+    let v: i64 = wire.get_i64_le(src, c.pos)
+    c.pos += 8u64
+    .Some(v)
+}
+
+/// Reads one finite little-endian `f32` (rejects `NaN` and `+/-Inf`).
+@budget(max_heap_allocs: 0)
+pub fn rd_f32_finite(src: [u8], mut c: ByteCur) -> Option<f32> {
+    let .Some(bits) = rd_u32(src, mut c) else { return .None }
+    let v: f32 = std.f32.from_bits(bits)
+    if !is_finite_f32(v) { return .None }
+    .Some(v)
+}
+
+/// Writes one `f32` in little-endian IEEE-754 bits.
+pub fn wr_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(v.to_bits())
+}
+
+/// Writes one `i32` in little-endian (safe for negative values).
+pub fn wr_i32(mut b: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+/// Writes one `i64` in little-endian (safe for negative values).
+pub fn wr_i64(mut b: std.bytes.Bytes, v: i64) {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+/// Writes one `bool` as `0` or `1`.
+pub fn wr_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+/// Writes a `u16`-length-prefixed UTF-8 string (truncated safely to `max_len` at UTF-8 boundary).
+pub fn wr_str(mut b: std.bytes.Bytes, s: str, max_len: u64) {
+    let n: u64 = if s.len() <= max_len { s.len() } else { s.floor_char_boundary(max_len) }
+    let cap: u64 = if n > 65535u64 { s.floor_char_boundary(65535u64) } else { n }
+    b.push_u16_le(cap.to_u16())
+    let i: u64 = 0u64
+    while i < cap {
+        b.push_byte(s.byte(i))
+        i += 1u64
+    }
+}
+
+/// Reads a `u16`-length-prefixed, UTF-8-validated string bounded by `max_len`.
+pub fn rd_str(src: [u8], mut c: ByteCur, max_len: u64) -> Option<str> {
+    let .Some(n16) = rd_u16(src, mut c) else { return .None }
+    let n: u64 = n16.to_u64()
+    if n > max_len || c.pos + n > src.len() { return .None }
+    let sl: [u8] = src[c.pos..c.pos + n]
+    c.pos += n
+    let s: str = try { std.text.from_utf8_slice(sl)? } catch { std.Malformed { .. } => return .None }
+    .Some(move s)
+}
+
+/// Writes a `u32`-length-prefixed byte slice.
+pub fn wr_blob(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+/// Reads a `u32`-length-prefixed byte slice bounded by `max_len`.
+pub fn rd_blob(src: [u8], mut c: ByteCur, max_len: u64) -> Option<Vec<u8>> {
+    let .Some(n32) = rd_u32(src, mut c) else { return .None }
+    let n: u64 = n32.to_u64()
+    if n > max_len || c.pos + n > src.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(src[c.pos + i])
+        i += 1u64
+    }
+    c.pos += n
+    .Some(move out)
+}
+
+/// Writes a `DimPos`.
+pub fn wr_dpos(mut b: std.bytes.Bytes, p: DimPos) {
+    wr_i32(mut b, p.dim); wr_i32(mut b, p.x); wr_i32(mut b, p.y); wr_i32(mut b, p.z)
+}
+
+/// Reads a `DimPos`.
+@budget(max_heap_allocs: 0)
+pub fn rd_dpos(src: [u8], mut c: ByteCur) -> Option<DimPos> {
+    let .Some(d) = rd_i32(src, mut c) else { return .None }
+    let .Some(x) = rd_i32(src, mut c) else { return .None }
+    let .Some(y) = rd_i32(src, mut c) else { return .None }
+    let .Some(z) = rd_i32(src, mut c) else { return .None }
+    .Some(DimPos { dim: d, x: x, y: y, z: z })
+}
+
+/// Clones a `Vec<u8>`.
+pub fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() { out.push(src[i]); i += 1u64 }
+    out
+}
+
+/// Player identity (UUID + cached display name) for `Player Module`, `Security Upgrade`, and router owner.
+pub struct OwnerInfo {
+    /// Player UUID (`UUID_NIL` when unset).
+    pub uuid: Uuid128
+    /// Last known player display name.
+    pub name: str
+}
+
+/// Returns an unset `OwnerInfo`.
+pub fn OwnerInfo.empty() -> OwnerInfo {
+    OwnerInfo { uuid: UUID_NIL, name: "" }
+}
+
+/// Clones an `OwnerInfo`.
+pub fn OwnerInfo.clone_info(o: OwnerInfo) -> OwnerInfo {
+    OwnerInfo { uuid: o.uuid, name: o.name.clone() }
+}
+
+/// Writes an `OwnerInfo`.
+pub fn wr_owner(mut b: std.bytes.Bytes, o: OwnerInfo) {
+    b.push_u64_le(o.uuid.hi)
+    b.push_u64_le(o.uuid.lo)
+    wr_str(mut b, o.name, MAX_PLAYER_NAME_BYTES)
+}
+
+/// Reads an `OwnerInfo`.
+pub fn rd_owner(src: [u8], mut c: ByteCur) -> Option<OwnerInfo> {
+    let .Some(hi) = rd_u64(src, mut c) else { return .None }
+    let .Some(lo) = rd_u64(src, mut c) else { return .None }
+    let .Some(nm) = rd_str(src, mut c, MAX_PLAYER_NAME_BYTES) else { return .None }
+    .Some(OwnerInfo { uuid: Uuid128 { hi: hi, lo: lo }, name: move nm })
+}
+
+/// Durable item stack carrying canonical `MCP1` bytes so components survive across
+/// ticks, block breaks, and world reloads even after transient JVM `meta_id`s expire.
+pub struct SavedStack {
+    /// Canonical `xxh64("ns:path", 0)` item hash (`0` when empty).
+    pub item_hash: u64
+    /// Stack count (`0` when empty).
+    pub count: i32
+    /// Cached transient host `meta_id` (`0` when plain or not yet re-interned).
+    pub meta_id: u32
+    /// Canonical unwrapped `MCP1` bytes (empty when no components).
+    pub mcp1: Vec<u8>
+}
+
+/// Returns an empty `SavedStack`.
+pub fn SavedStack.empty() -> SavedStack {
+    SavedStack { item_hash: 0u64, count: 0i32, meta_id: 0u32, mcp1: Vec.new<u8>() }
+}
+
+/// Creates a plain `SavedStack` with no components.
+pub fn SavedStack.plain(item_hash: u64, count: i32) -> SavedStack {
+    if item_hash == 0u64 || count <= 0i32 { return SavedStack.empty() }
+    SavedStack { item_hash: item_hash, count: count, meta_id: 0u32, mcp1: Vec.new<u8>() }
+}
+
+/// Returns `true` when `s` is empty.
+@budget(max_heap_allocs: 0)
+pub fn SavedStack.is_empty(s: SavedStack) -> bool {
+    s.item_hash == 0u64 || s.count <= 0i32
+}
+
+/// Returns `true` when `s` carries non-empty component data.
+@budget(max_heap_allocs: 0)
+pub fn SavedStack.has_meta(s: SavedStack) -> bool {
+    !s.mcp1.is_empty() || (s.meta_id != 0u32 && s.meta_id != marrow.META_ID_INVALID)
+}
+
+/// Deep-clones a `SavedStack`.
+pub fn SavedStack.clone_stack(s: SavedStack) -> SavedStack {
+    if s.is_empty() { return SavedStack.empty() }
+    SavedStack {
+        item_hash: s.item_hash,
+        count: s.count,
+        meta_id: s.meta_id,
+        mcp1: clone_bytes(s.mcp1.view_of()),
+    }
+}
+
+/// Deep-clones `s` with a new `count`.
+pub fn SavedStack.with_count(s: SavedStack, count: i32) -> SavedStack {
+    if s.item_hash == 0u64 || count <= 0i32 { return SavedStack.empty() }
+    SavedStack {
+        item_hash: s.item_hash,
+        count: count,
+        meta_id: s.meta_id,
+        mcp1: clone_bytes(s.mcp1.view_of()),
+    }
+}
+
+/// Returns `true` when `a` and `b` represent the same item and identical canonical components.
+@budget(max_heap_allocs: 0)
+pub fn saved_same_item_and_meta(a: SavedStack, b: SavedStack) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    if a.item_hash != b.item_hash { return false }
+    if a.mcp1.is_empty() && b.mcp1.is_empty() {
+        return a.meta_id == b.meta_id
+    }
+    if a.mcp1.len() != b.mcp1.len() { return false }
+    std.bytes.eq(a.mcp1.view_of(), b.mcp1.view_of())
+}
+
+/// Writes a `SavedStack` (stores durable `mcp1`, never transient `meta_id`).
+pub fn wr_stack(mut b: std.bytes.Bytes, s: SavedStack) {
+    if s.is_empty() {
+        b.push_u64_le(0u64)
+        return
+    }
+    b.push_u64_le(s.item_hash)
+    wr_i32(mut b, s.count)
+    if s.mcp1.len() <= MAX_SAVED_MCP1_BYTES {
+        wr_blob(mut b, s.mcp1.view_of())
+    } else {
+        b.push_u32_le(0u32)
+    }
+}
+
+/// Reads a `SavedStack` with strict bounds (`count` in `1..=max_count`).
+pub fn rd_stack(src: [u8], mut c: ByteCur, max_count: i32) -> Option<SavedStack> {
+    let .Some(ih) = rd_u64(src, mut c) else { return .None }
+    if ih == 0u64 { return .Some(SavedStack.empty()) }
+    let .Some(cnt) = rd_i32(src, mut c) else { return .None }
+    if cnt <= 0i32 || cnt > max_count { return .None }
+    let .Some(mcp) = rd_blob(src, mut c, MAX_SAVED_MCP1_BYTES) else { return .None }
+    let clean: Vec<u8> = if mcp.is_empty() || component.is_empty_canonical_patch(mcp.view_of()) {
+        Vec.new<u8>()
+    } else {
+        mcp
+    }
+    .Some(SavedStack { item_hash: ih, count: cnt, meta_id: 0u32, mcp1: move clean })
+}
+
+/// Writes a `SavedStack` for S2C network sync (includes `meta_id` hint + `mcp1`).
+pub fn wr_stack_vec(mut b: std.bytes.Bytes, xs: Vec<SavedStack>) {
+    b.push_u16_le(xs.len().to_u16())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        wr_stack(mut b, xs[i])
+        i += 1u64
+    }
+}
+
+/// Reads a fixed-size `Vec<SavedStack>` (padded to `exact_len`, rejects `> exact_len`).
+pub fn rd_stack_vec(src: [u8], mut c: ByteCur, exact_len: u64, max_count: i32) -> Option<Vec<SavedStack>> {
+    let .Some(n16) = rd_u16(src, mut c) else { return .None }
+    let n: u64 = n16.to_u64()
+    if n > exact_len { return .None }
+    let out: Vec<SavedStack> = Vec.with_capacity<SavedStack>(exact_len)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(s) = rd_stack(src, mut c, max_count) else { return .None }
+        out.push(move s)
+        i += 1u64
+    }
+    while out.len() < exact_len {
+        out.push(SavedStack.empty())
+    }
+    .Some(move out)
+}
+
+/// Creates a `Vec<SavedStack>` of `n` empty stacks.
+pub fn empty_stacks(n: u64) -> Vec<SavedStack> {
+    let out: Vec<SavedStack> = Vec.with_capacity<SavedStack>(n)
+    let i: u64 = 0u64
+    while i < n { out.push(SavedStack.empty()); i += 1u64 }
+    out
+}
+
+/// Deep-clones a `Vec<SavedStack>`.
+pub fn clone_stacks(xs: Vec<SavedStack>) -> Vec<SavedStack> {
+    let out: Vec<SavedStack> = Vec.with_capacity<SavedStack>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() { out.push(xs[i].clone_stack()); i += 1u64 }
+    out
+}
+
+/// Returns `true` when every stack in `xs` is empty.
+@budget(max_heap_allocs: 0)
+pub fn all_stacks_empty(xs: Vec<SavedStack>) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if !xs[i].is_empty() { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Extracts the low 32-bit `meta_id` from a `marrow.StackHandle`.
+@budget(max_heap_allocs: 0)
+pub fn stack_meta_id(s: marrow.StackHandle) -> u32 {
+    (s.aux_val & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Builds a `marrow.StackHandle` from `(item_hash, count, meta_id)`.
+@budget(max_heap_allocs: 0)
+pub fn make_stack_handle(item_hash: u64, count: i64, meta_id: u32) -> marrow.StackHandle {
+    if item_hash == 0u64 || count <= 0i64 { return marrow.stack_handle_empty() }
+    marrow.StackHandle {
+        key: resource.key_from_bits(item_hash),
+        amount: count,
+        aux_val: meta_id.to_u64(),
+    }
+}
+
+/// Reads canonical unwrapped `MCP1` bytes for `meta_id` from the live host (empty `Vec` when plain).
+pub fn read_host_mcp1(meta_id: u32) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if meta_id == component.META_ID_EMPTY {
+        return .Some(Vec.new<u8>())
+    }
+    if meta_id == marrow.META_ID_INVALID {
+        return .None
+    }
+    let stack_buf: [u8; 1024] = [0u8; 1024]
+    let n: i64 = marrow.WorldRead.component_read(meta_id, 0u64, mut stack_buf)
+    if n <= 0i64 || n.to_u64() > MAX_SAVED_MCP1_BYTES {
+        return .None
+    }
+    let need: u64 = n.to_u64()
+    let raw: Vec<u8> = if need <= 1024u64 {
+        clone_bytes(stack_buf[0u64..need])
+    } else {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let n2: i64 = marrow.WorldRead.component_read(meta_id, 0u64, mut big.view_of_mut())
+        if n2 != n { return .None }
+        big
+    }
+    if component.is_empty_canonical_patch(raw.view_of()) {
+        return .Some(Vec.new<u8>())
+    }
+    match component.unwrap_host_custom_data_mcp1(raw.view_of()) {
+        .Some(u) => if component.is_empty_canonical_patch(u.view_of()) { .Some(Vec.new<u8>()) } else { .Some(move u) },
+        .None => .Some(move raw),
+    }
+}
+
+/// Captures a live `marrow.StackHandle` into a durable `SavedStack` (exporting its `MCP1` bytes).
+pub fn saved_from_live(sh: marrow.StackHandle) -> SavedStack needs { marrow.WorldRead } {
+    if marrow.stack_handle_is_empty(sh) || sh.key.bits == 0u64 || sh.amount <= 0i64 {
+        return SavedStack.empty()
+    }
+    let mid: u32 = stack_meta_id(sh)
+    let cnt: i32 = clamp_i64(sh.amount, 1i64, 99i64).to_i32()
+    if mid == 0u32 || mid == marrow.META_ID_INVALID {
+        return SavedStack.plain(sh.key.bits, cnt)
+    }
+    let mcp: Vec<u8> = read_host_mcp1(mid) ?? Vec.new<u8>()
+    SavedStack { item_hash: sh.key.bits, count: cnt, meta_id: mid, mcp1: move mcp }
+}
+
+/// Ensures `s.meta_id` is freshly interned on the server and returns a live `marrow.StackHandle`.
+pub fn saved_to_live(mut s: SavedStack) -> marrow.StackHandle needs { marrow.WorldWrite } {
+    if s.is_empty() { return marrow.stack_handle_empty() }
+    if s.mcp1.is_empty() {
+        return make_stack_handle(s.item_hash, s.count.to_i64(), s.meta_id)
+    }
+    // Always re-merge from canonical MCP1 bytes so transient JVM meta_ids never go stale.
+    let mid: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, s.mcp1.view_of())
+    if mid != marrow.META_ID_INVALID {
+        s.meta_id = mid
+        return make_stack_handle(s.item_hash, s.count.to_i64(), mid)
+    }
+    make_stack_handle(s.item_hash, s.count.to_i64(), s.meta_id)
+}
+
+/// Interns `s.mcp1` on the client for GUI icon/tooltip rendering (returns `0` when plain).
+pub fn saved_client_meta(mut s: SavedStack) -> u32 needs { marrow.Ui } {
+    if s.is_empty() { return 0u32 }
+    if s.mcp1.is_empty() { return s.meta_id }
+    if s.meta_id != 0u32 && s.meta_id != marrow.META_ID_INVALID { return s.meta_id }
+    let mid: u32 = marrow.Ui.component_intern_client(s.mcp1.view_of())
+    if mid != marrow.META_ID_INVALID {
+        s.meta_id = mid
+        return mid
+    }
+    0u32
+}
+
+/// Reads a single key's raw payload from canonical `MCP1` bytes.
+pub fn mcp1_get_key(raw: [u8], key: str) -> Option<Vec<u8>> {
+    if raw.is_empty() || component.is_empty_canonical_patch(raw) { return .None }
+    let .Some(p) = component.decode_patch(raw) else { return .None }
+    let .Some(pl) = p.get_payload(key) else { return .None }
+    .Some(clone_bytes(pl))
+}
+
+/// Sets or clears a single key on canonical `MCP1` bytes, preserving all sibling components.
+pub fn mcp1_set_key(base_raw: [u8], key: str, payload: Option<[u8]>) -> Option<Vec<u8>> {
+    let patch: component.ComponentPatch = if base_raw.is_empty() || component.is_empty_canonical_patch(base_raw) {
+        component.ComponentPatch.new()
+    } else {
+        let .Some(p) = component.decode_patch(base_raw) else { return .None }
+        p
+    }
+    match payload {
+        .Some(pl) => patch.set_key(key, pl),
+        .None => { let _ = patch.clear_key(key) },
+    }
+    if patch.is_empty() {
+        return .Some(Vec.new<u8>())
+    }
+    component.encode_patch_checked(patch)
+}
+
+/// Interns `mcp1` (empty -> `META_ID_EMPTY`) synchronously on the server.
+pub fn intern_mcp1_server(mcp1: [u8]) -> Option<u32> needs { marrow.WorldWrite } {
+    if mcp1.is_empty() || component.is_empty_canonical_patch(mcp1) {
+        return .Some(component.META_ID_EMPTY)
+    }
+    let mid: u32 = marrow.WorldWrite.component_merge(component.META_ID_EMPTY, mcp1)
+    if mid == marrow.META_ID_INVALID { .None } else { .Some(mid) }
+}
+
+/// Common 5-bit module filter flags (matches upstream `ModuleFlags`).
+@derive(Copy, Eq)
+pub struct ModuleFlags {
+    /// `true` = whitelist, `false` = blacklist (default `false`).
+    pub white_list: bool
+    /// Match item durability/damage (default `true`).
+    pub match_damage: bool
+    /// Match full item components (default `false`).
+    pub match_components: bool
+    /// Match any shared item/fluid tag (default `false`).
+    pub match_tags: bool
+    /// Require all filter entries to match (AND) instead of any (OR) (default `false`).
+    pub match_all: bool
+}
+
+/// Default `ModuleFlags` matching upstream `ModuleFlags.DEFAULT`.
+@budget(max_heap_allocs: 0)
+pub fn ModuleFlags.default() -> ModuleFlags {
+    ModuleFlags {
+        white_list: false,
+        match_damage: true,
+        match_components: false,
+        match_tags: false,
+        match_all: false,
+    }
+}
+
+/// Packs `ModuleFlags` into one byte.
+@budget(max_heap_allocs: 0)
+pub fn flags_to_u8(f: ModuleFlags) -> u8 {
+    let v: u8 = 0u8
+    if f.white_list { v |= 0x01u8 }
+    if f.match_damage { v |= 0x02u8 }
+    if f.match_components { v |= 0x04u8 }
+    if f.match_tags { v |= 0x08u8 }
+    if f.match_all { v |= 0x10u8 }
+    v
+}
+
+/// Unpacks `ModuleFlags` from one byte.
+@budget(max_heap_allocs: 0)
+pub fn flags_from_u8(v: u8) -> ModuleFlags {
+    ModuleFlags {
+        white_list: (v & 0x01u8) != 0u8,
+        match_damage: (v & 0x02u8) != 0u8,
+        match_components: (v & 0x04u8) != 0u8,
+        match_tags: (v & 0x08u8) != 0u8,
+        match_all: (v & 0x10u8) != 0u8,
+    }
+}
+
+/// One bound target block and face on a targeted module.
+pub struct ModuleTarget {
+    /// Target dimension and block coordinates.
+    pub pos: DimPos
+    /// Target face (`0..=5`).
+    pub face: u8
+    /// Cached block identifier/name for tooltips.
+    pub label: str
+}
+
+/// Clones a `ModuleTarget`.
+pub fn ModuleTarget.clone_tgt(t: ModuleTarget) -> ModuleTarget {
+    ModuleTarget { pos: t.pos, face: t.face, label: t.label.clone() }
+}
+
+/// Writes a `ModuleTarget`.
+pub fn wr_target(mut b: std.bytes.Bytes, t: ModuleTarget) {
+    wr_dpos(mut b, t.pos)
+    b.push_byte(t.face)
+    wr_str(mut b, t.label, MAX_STR_BYTES)
+}
+
+/// Reads a `ModuleTarget`.
+pub fn rd_target(src: [u8], mut c: ByteCur) -> Option<ModuleTarget> {
+    let .Some(p) = rd_dpos(src, mut c) else { return .None }
+    let .Some(f) = rd_u8(src, mut c) else { return .None }
+    if f > 5u8 { return .None }
+    let .Some(lbl) = rd_str(src, mut c, MAX_STR_BYTES) else { return .None }
+    .Some(ModuleTarget { pos: p, face: f, label: move lbl })
+}
+
+/// All scalar (non-inventory) settings of a module (sent over `C2S` `ModuleSettings`).
+@derive(Copy, Eq)
+pub struct ModuleParams {
+    /// Filter flags.
+    pub flags: ModuleFlags
+    /// Relative facing direction.
+    pub facing: RelativeDir
+    /// Tri-state termination rule.
+    pub termination: Termination
+    /// Per-module redstone mode (active when Redstone Augment is installed).
+    pub redstone: RedstoneMode
+    /// Regulator threshold (`0` = disabled; items, mB, or `%`).
+    pub regulator: i32
+    /// Activator action type.
+    pub act_action: ActivatorAction
+    /// Activator look direction.
+    pub act_look: LookDir
+    /// Activator entity selection mode.
+    pub act_entity_mode: EntityMode
+    /// Activator sneaking flag.
+    pub act_sneak: bool
+    /// Breaker match type (`Item` or `Block`).
+    pub break_match_block: bool
+    /// Detector signal level (`0..=15`, default `15`).
+    pub det_level: u8
+    /// Detector strong (direct) signal flag.
+    pub det_strong: bool
+    /// Distributor strategy.
+    pub dist_strategy: DistStrategy
+    /// Distributor / Energy Distributor direction (default `FromRouter`).
+    pub dist_dir: TransferDir
+    /// Flinger speed (`0..=20`).
+    pub flinger_speed: f32
+    /// Flinger pitch (`-90..=90`).
+    pub flinger_pitch: f32
+    /// Flinger yaw (`-60..=60`).
+    pub flinger_yaw: f32
+    /// Fluid max transfer per operation (`0` = `1000` mB).
+    pub fluid_max_xfer: i32
+    /// Fluid transfer direction (default `ToRouter`).
+    pub fluid_dir: TransferDir
+    /// Fluid force-empty into non-empty replaceable blocks.
+    pub fluid_force_empty: bool
+    /// Fluid regulator in absolute mB (`true`) vs `%` (`false`).
+    pub fluid_reg_abs: bool
+    /// Player module transfer direction (default `ToRouter`).
+    pub player_dir: TransferDir
+    /// Player module inventory section (default `Main`).
+    pub player_section: PlayerSection
+    /// Vacuum XP auto-eject flag.
+    pub vac_auto_eject: bool
+    /// Vacuum XP collection output type (default `BottleOEnchanting`).
+    pub vac_xp_type: XpType
+}
+
+/// Default `ModuleParams` matching all upstream `*Settings.DEFAULT` records.
+@budget(max_heap_allocs: 0)
+pub fn ModuleParams.default() -> ModuleParams {
+    ModuleParams {
+        flags: ModuleFlags.default(),
+        facing: .None,
+        termination: .None,
+        redstone: .Always,
+        regulator: 0i32,
+        act_action: .ItemOrBlock,
+        act_look: .Level,
+        act_entity_mode: .Nearest,
+        act_sneak: false,
+        break_match_block: false,
+        det_level: 15u8,
+        det_strong: false,
+        dist_strategy: .RoundRobin,
+        dist_dir: .FromRouter,
+        flinger_speed: 0.0f32,
+        flinger_pitch: 0.0f32,
+        flinger_yaw: 0.0f32,
+        fluid_max_xfer: 0i32,
+        fluid_dir: .ToRouter,
+        fluid_force_empty: false,
+        fluid_reg_abs: false,
+        player_dir: .ToRouter,
+        player_section: .Main,
+        vac_auto_eject: false,
+        vac_xp_type: .BottleOEnchanting,
+    }
+}
+
+/// Sanitizes `ModuleParams` to legal upstream ranges.
+@budget(max_heap_allocs: 0)
+pub fn ModuleParams.sanitize(p: ModuleParams) -> ModuleParams {
+    let q: ModuleParams = p
+    q.regulator = clamp_i32(q.regulator, 0i32, 1_000_000i32)
+    if q.det_level > 15u8 { q.det_level = 15u8 }
+    q.flinger_speed = clamp_f32_finite(q.flinger_speed, FLINGER_MIN_SPEED, FLINGER_MAX_SPEED, 0.0f32)
+    q.flinger_pitch = clamp_f32_finite(q.flinger_pitch, FLINGER_MIN_PITCH, FLINGER_MAX_PITCH, 0.0f32)
+    q.flinger_yaw = clamp_f32_finite(q.flinger_yaw, FLINGER_MIN_YAW, FLINGER_MAX_YAW, 0.0f32)
+    q.fluid_max_xfer = clamp_i32(q.fluid_max_xfer, 0i32, 1_000_000i32)
+    q
+}
+
+/// Writes `ModuleParams` (fixed 36 bytes).
+pub fn wr_module_params(mut b: std.bytes.Bytes, p: ModuleParams) {
+    b.push_byte(flags_to_u8(p.flags))
+    b.push_byte(rel_dir_to_u8(p.facing))
+    b.push_byte(term_to_u8(p.termination))
+    b.push_byte(rs_mode_to_u8(p.redstone))
+    wr_i32(mut b, p.regulator)
+    b.push_byte(act_action_to_u8(p.act_action))
+    b.push_byte(look_dir_to_u8(p.act_look))
+    b.push_byte(ent_mode_to_u8(p.act_entity_mode))
+    let bits: u8 = 0u8
+    if p.act_sneak { bits |= 1u8 }
+    if p.break_match_block { bits |= 2u8 }
+    if p.det_strong { bits |= 4u8 }
+    if p.fluid_force_empty { bits |= 8u8 }
+    if p.fluid_reg_abs { bits |= 16u8 }
+    if p.vac_auto_eject { bits |= 32u8 }
+    b.push_byte(bits)
+    b.push_byte(p.det_level)
+    b.push_byte(dist_strat_to_u8(p.dist_strategy))
+    b.push_byte(xfer_dir_to_u8(p.dist_dir))
+    b.push_byte(xfer_dir_to_u8(p.fluid_dir))
+    b.push_byte(xfer_dir_to_u8(p.player_dir))
+    b.push_byte(player_sect_to_u8(p.player_section))
+    b.push_byte(xp_type_to_u8(p.vac_xp_type))
+    b.push_byte(0u8)
+    wr_f32(mut b, p.flinger_speed)
+    wr_f32(mut b, p.flinger_pitch)
+    wr_f32(mut b, p.flinger_yaw)
+    wr_i32(mut b, p.fluid_max_xfer)
+}
+
+/// Reads and strictly validates `ModuleParams` (rejects `NaN`/Inf and out-of-range enums).
+@budget(max_heap_allocs: 0)
+pub fn rd_module_params(src: [u8], mut c: ByteCur) -> Option<ModuleParams> {
+    let .Some(fl) = rd_u8(src, mut c) else { return .None }
+    let .Some(fc) = rd_u8(src, mut c) else { return .None }
+    let .Some(tm) = rd_u8(src, mut c) else { return .None }
+    let .Some(rs) = rd_u8(src, mut c) else { return .None }
+    let .Some(reg) = rd_i32(src, mut c) else { return .None }
+    let .Some(aa) = rd_u8(src, mut c) else { return .None }
+    let .Some(al) = rd_u8(src, mut c) else { return .None }
+    let .Some(ae) = rd_u8(src, mut c) else { return .None }
+    let .Some(bits) = rd_u8(src, mut c) else { return .None }
+    let .Some(dl) = rd_u8(src, mut c) else { return .None }
+    let .Some(ds) = rd_u8(src, mut c) else { return .None }
+    let .Some(dd) = rd_u8(src, mut c) else { return .None }
+    let .Some(fd) = rd_u8(src, mut c) else { return .None }
+    let .Some(pd) = rd_u8(src, mut c) else { return .None }
+    let .Some(ps) = rd_u8(src, mut c) else { return .None }
+    let .Some(xt) = rd_u8(src, mut c) else { return .None }
+    let .Some(_pad) = rd_u8(src, mut c) else { return .None }
+    let .Some(fsp) = rd_f32_finite(src, mut c) else { return .None }
+    let .Some(fpi) = rd_f32_finite(src, mut c) else { return .None }
+    let .Some(fya) = rd_f32_finite(src, mut c) else { return .None }
+    let .Some(fmx) = rd_i32(src, mut c) else { return .None }
+    if fc > 6u8 || tm > 2u8 || rs > 4u8 || aa > 2u8 || al > 2u8 || ae > 2u8
+        || dl > 15u8 || ds > 3u8 || dd > 1u8 || fd > 1u8 || pd > 1u8 || ps > 4u8 || xt > 6u8 {
+        return .None
+    }
+    if reg < 0i32 || fmx < 0i32 { return .None }
+    let p: ModuleParams = ModuleParams {
+        flags: flags_from_u8(fl),
+        facing: rel_dir_from_u8(fc),
+        termination: term_from_u8(tm),
+        redstone: rs_mode_from_u8(rs),
+        regulator: reg,
+        act_action: act_action_from_u8(aa),
+        act_look: look_dir_from_u8(al),
+        act_entity_mode: ent_mode_from_u8(ae),
+        act_sneak: (bits & 1u8) != 0u8,
+        break_match_block: (bits & 2u8) != 0u8,
+        det_level: dl,
+        det_strong: (bits & 4u8) != 0u8,
+        dist_strategy: dist_strat_from_u8(ds),
+        dist_dir: xfer_dir_from_u8(dd),
+        flinger_speed: fsp,
+        flinger_pitch: fpi,
+        flinger_yaw: fya,
+        fluid_max_xfer: fmx,
+        fluid_dir: xfer_dir_from_u8(fd),
+        fluid_force_empty: (bits & 8u8) != 0u8,
+        fluid_reg_abs: (bits & 16u8) != 0u8,
+        player_dir: xfer_dir_from_u8(pd),
+        player_section: player_sect_from_u8(ps),
+        vac_auto_eject: (bits & 32u8) != 0u8,
+        vac_xp_type: xp_type_from_u8(xt),
+    }
+    .Some(p.sanitize())
+}
+
+/// Complete persistent state stored on a module `ItemStack` (`modularrouters:module`).
+pub struct ModuleData {
+    /// Scalar settings.
+    pub params: ModuleParams
+    /// Round-robin filter cursor.
+    pub rr_counter: u32
+    /// 9 ghost filter slots (may contain smart filters with their own `MCP1`).
+    pub filter: Vec<SavedStack>
+    /// 4 real augment slots (conserved on insert/extract/reset!).
+    pub augments: Vec<SavedStack>
+    /// 9 ghost template slots (Extruder Mk2 only).
+    pub template: Vec<SavedStack>
+    /// Up to 8 bound targets.
+    pub targets: Vec<ModuleTarget>
+    /// Stored pickaxe (Breaker / Extruder Mk1; empty = default stone pickaxe).
+    pub pickaxe: SavedStack
+    /// Bound owner (Player Module).
+    pub owner: OwnerInfo
+}
+
+/// Returns a fresh default `ModuleData`.
+pub fn ModuleData.default() -> ModuleData {
+    ModuleData {
+        params: ModuleParams.default(),
+        rr_counter: 0u32,
+        filter: empty_stacks(N_FILTER_SLOTS),
+        augments: empty_stacks(N_AUGMENT_SLOTS),
+        template: empty_stacks(N_TEMPLATE_SLOTS),
+        targets: Vec.new<ModuleTarget>(),
+        pickaxe: SavedStack.empty(),
+        owner: OwnerInfo.empty(),
+    }
+}
+
+/// Deep-clones a `ModuleData`.
+pub fn ModuleData.clone_data(d: ModuleData) -> ModuleData {
+    let ts: Vec<ModuleTarget> = Vec.with_capacity<ModuleTarget>(d.targets.len())
+    let i: u64 = 0u64
+    while i < d.targets.len() { ts.push(d.targets[i].clone_tgt()); i += 1u64 }
+    ModuleData {
+        params: d.params,
+        rr_counter: d.rr_counter,
+        filter: clone_stacks(d.filter),
+        augments: clone_stacks(d.augments),
+        template: clone_stacks(d.template),
+        targets: move ts,
+        pickaxe: d.pickaxe.clone_stack(),
+        owner: d.owner.clone_info(),
+    }
+}
+
+/// Returns `true` when `d` equals the unconfigured default (so fresh modules stay stackable!).
+@budget(max_heap_allocs: 0)
+pub fn ModuleData.is_default(d: ModuleData) -> bool {
+    d.params == ModuleParams.default()
+        && d.rr_counter == 0u32
+        && all_stacks_empty(d.filter)
+        && all_stacks_empty(d.augments)
+        && all_stacks_empty(d.template)
+        && d.targets.is_empty()
+        && d.pickaxe.is_empty()
+        && !uuid_is_set(d.owner.uuid)
+}
+
+/// Counts total installed copies of `aug` across the 4 augment slots.
+@budget(max_heap_allocs: 0)
+pub fn ModuleData.augment_count(d: ModuleData, ids: IdCache, aug: AugmentKind) -> i32 {
+    let want: u64 = ids.augments[augment_to_u8(aug).to_u64()]
+    let total: i32 = 0i32
+    let i: u64 = 0u64
+    while i < d.augments.len() {
+        if !d.augments[i].is_empty() && d.augments[i].item_hash == want {
+            total += d.augments[i].count
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Computes effective range of `mk` with `d`'s Range Up / Range Down augments.
+@budget(max_heap_allocs: 0)
+pub fn ModuleData.effective_range(d: ModuleData, ids: IdCache, cfg: MrConfig, mk: ModuleKind) -> i32 {
+    if !module_is_ranged(mk) { return 0i32 }
+    let (base_r, max_r): (i32, i32) = cfg.module_range(mk)
+    let boost: i32 = d.augment_count(ids, .RangeUp) - d.augment_count(ids, .RangeDown)
+    clamp_i32(base_r + boost, 1i32, max_r)
+}
+
+/// Computes effective regulator threshold (`0` when no Regulator Augment is installed).
+@budget(max_heap_allocs: 0)
+pub fn ModuleData.effective_regulator(d: ModuleData, ids: IdCache) -> i32 {
+    if d.augment_count(ids, .Regulator) > 0i32 { d.params.regulator } else { 0i32 }
+}
+
+/// Computes effective per-module redstone mode (`Always` when no Redstone Augment is installed).
+@budget(max_heap_allocs: 0)
+pub fn ModuleData.effective_redstone(d: ModuleData, ids: IdCache) -> RedstoneMode {
+    if d.augment_count(ids, .Redstone) > 0i32 { d.params.redstone } else { .Always }
+}
+
+/// Computes effective items-per-tick for this module inside a router with `router_ipt`.
+@budget(max_heap_allocs: 0)
+pub fn ModuleData.effective_ipt(d: ModuleData, ids: IdCache, router_ipt: i32) -> i32 {
+    let n: i32 = d.augment_count(ids, .Stack)
+    if n > 0i32 {
+        let sh: u32 = clamp_i32(n, 0i32, 6i32).to_u32()
+        (1u32 << sh).to_i32()
+    } else {
+        router_ipt
+    }
+}
+
+/// Encodes `ModuleData` into bytes.
+pub fn encode_module_data(d: ModuleData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_u32_le(MAGIC_MODULE)
+    wr_module_params(mut b, d.params)
+    b.push_u32_le(d.rr_counter)
+    wr_stack_vec(mut b, d.filter)
+    wr_stack_vec(mut b, d.augments)
+    wr_stack_vec(mut b, d.template)
+    let tn: u64 = if d.targets.len() > MAX_MODULE_TARGETS { MAX_MODULE_TARGETS } else { d.targets.len() }
+    b.push_byte(tn.to_u8())
+    let i: u64 = 0u64
+    while i < tn { wr_target(mut b, d.targets[i]); i += 1u64 }
+    wr_stack(mut b, d.pickaxe)
+    wr_owner(mut b, d.owner)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `ModuleData` with strict bounds and fail-closed validation.
+pub fn decode_module_data(src: [u8]) -> Option<ModuleData> {
+    let c: ByteCur = cur_new()
+    let .Some(magic) = rd_u32(src, mut c) else { return .None }
+    if magic != MAGIC_MODULE { return .None }
+    let .Some(params) = rd_module_params(src, mut c) else { return .None }
+    let .Some(rr) = rd_u32(src, mut c) else { return .None }
+    let .Some(flt) = rd_stack_vec(src, mut c, N_FILTER_SLOTS, 99i32) else { return .None }
+    let .Some(aug) = rd_stack_vec(src, mut c, N_AUGMENT_SLOTS, 64i32) else { return .None }
+    let .Some(tpl) = rd_stack_vec(src, mut c, N_TEMPLATE_SLOTS, 99i32) else { return .None }
+    let .Some(tn8) = rd_u8(src, mut c) else { return .None }
+    let tn: u64 = tn8.to_u64()
+    if tn > MAX_MODULE_TARGETS { return .None }
+    let tgts: Vec<ModuleTarget> = Vec.with_capacity<ModuleTarget>(tn)
+    let i: u64 = 0u64
+    while i < tn {
+        let .Some(t) = rd_target(src, mut c) else { return .None }
+        tgts.push(move t)
+        i += 1u64
+    }
+    let .Some(pick) = rd_stack(src, mut c, 1i32) else { return .None }
+    let .Some(own) = rd_owner(src, mut c) else { return .None }
+    .Some(ModuleData {
+        params: params,
+        rr_counter: rr,
+        filter: move flt,
+        augments: move aug,
+        template: move tpl,
+        targets: move tgts,
+        pickaxe: move pick,
+        owner: move own,
+    })
+}
+
+/// One Inspection Filter comparison rule.
+@derive(Copy, Eq)
+pub struct InspectRule {
+    /// Subject attribute.
+    pub subject: InspectSubject
+    /// Comparison operator.
+    pub op: InspectOp
+    /// Target integer threshold.
+    pub target: i32
+}
+
+/// Persistent state stored on any of the 5 smart filter items (`modularrouters:filter`).
+pub struct SmartFilterData {
+    /// 54 ghost slots (Bulk Item Filter; empty for other kinds).
+    pub bulk: Vec<SavedStack>
+    /// Up to 6 strings (Mod namespace, Regex pattern, or Tag `ns:path`).
+    pub strings: Vec<str>
+    /// Up to 6 inspection rules (Inspection Filter).
+    pub rules: Vec<InspectRule>
+    /// `true` = match ALL rules (AND), `false` = match ANY rule (OR) (Inspection Filter).
+    pub match_all: bool
+}
+
+/// Returns a default `SmartFilterData`.
+pub fn SmartFilterData.default(kind: FilterKind) -> SmartFilterData {
+    SmartFilterData {
+        bulk: if kind == .BulkItem { empty_stacks(N_BULK_FILTER_SLOTS) } else { Vec.new<SavedStack>() },
+        strings: Vec.new<str>(),
+        rules: Vec.new<InspectRule>(),
+        match_all: false,
+    }
+}
+
+/// Deep-clones a `SmartFilterData`.
+pub fn SmartFilterData.clone_data(d: SmartFilterData) -> SmartFilterData {
+    let ss: Vec<str> = Vec.with_capacity<str>(d.strings.len())
+    let i: u64 = 0u64
+    while i < d.strings.len() { ss.push(d.strings[i].clone()); i += 1u64 }
+    let rs: Vec<InspectRule> = Vec.with_capacity<InspectRule>(d.rules.len())
+    let j: u64 = 0u64
+    while j < d.rules.len() { rs.push(d.rules[j]); j += 1u64 }
+    SmartFilterData {
+        bulk: clone_stacks(d.bulk),
+        strings: move ss,
+        rules: move rs,
+        match_all: d.match_all,
+    }
+}
+
+/// Returns `true` when `d` holds no entries.
+@budget(max_heap_allocs: 0)
+pub fn SmartFilterData.is_default(d: SmartFilterData) -> bool {
+    all_stacks_empty(d.bulk) && d.strings.is_empty() && d.rules.is_empty() && !d.match_all
+}
+
+/// Returns the number of configured entries for tooltip display.
+@budget(max_heap_allocs: 0)
+pub fn SmartFilterData.entry_count(d: SmartFilterData, kind: FilterKind) -> u64 {
+    match kind {
+        .BulkItem => {
+            let n: u64 = 0u64
+            let i: u64 = 0u64
+            while i < d.bulk.len() { if !d.bulk[i].is_empty() { n += 1u64 }; i += 1u64 }
+            n
+        },
+        .Inspection => d.rules.len(),
+        .Mod | .Regex | .Tag => d.strings.len(),
+    }
+}
+
+/// Encodes `SmartFilterData`.
+pub fn encode_filter_data(d: SmartFilterData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(MAGIC_FILTER)
+    wr_bool(mut b, d.match_all)
+    // Sparse encoding for bulk slots keeps empty/small Bulk Item Filters tiny.
+    let non_empty: u16 = 0u16
+    let i: u64 = 0u64
+    while i < d.bulk.len() && i < N_BULK_FILTER_SLOTS {
+        if !d.bulk[i].is_empty() { non_empty += 1u16 }
+        i += 1u64
+    }
+    b.push_u16_le(non_empty)
+    let j: u64 = 0u64
+    while j < d.bulk.len() && j < N_BULK_FILTER_SLOTS {
+        if !d.bulk[j].is_empty() {
+            b.push_byte(j.to_u8())
+            wr_stack(mut b, d.bulk[j])
+        }
+        j += 1u64
+    }
+    let sn: u64 = if d.strings.len() > MAX_SMART_FILTER_ENTRIES { MAX_SMART_FILTER_ENTRIES } else { d.strings.len() }
+    b.push_byte(sn.to_u8())
+    let si: u64 = 0u64
+    while si < sn { wr_str(mut b, d.strings[si], MAX_STR_BYTES); si += 1u64 }
+    let rn: u64 = if d.rules.len() > MAX_SMART_FILTER_ENTRIES { MAX_SMART_FILTER_ENTRIES } else { d.rules.len() }
+    b.push_byte(rn.to_u8())
+    let ri: u64 = 0u64
+    while ri < rn {
+        b.push_byte(insp_subj_to_u8(d.rules[ri].subject))
+        b.push_byte(insp_op_to_u8(d.rules[ri].op))
+        wr_i32(mut b, d.rules[ri].target)
+        ri += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `SmartFilterData` with strict bounds.
+pub fn decode_filter_data(src: [u8], kind: FilterKind) -> Option<SmartFilterData> {
+    let c: ByteCur = cur_new()
+    let .Some(magic) = rd_u32(src, mut c) else { return .None }
+    if magic != MAGIC_FILTER { return .None }
+    let .Some(ma) = rd_bool(src, mut c) else { return .None }
+    let .Some(bn16) = rd_u16(src, mut c) else { return .None }
+    let bn: u64 = bn16.to_u64()
+    if bn > N_BULK_FILTER_SLOTS { return .None }
+    let bulk: Vec<SavedStack> = if kind == .BulkItem || bn > 0u64 { empty_stacks(N_BULK_FILTER_SLOTS) } else { Vec.new<SavedStack>() }
+    let i: u64 = 0u64
+    while i < bn {
+        let .Some(idx8) = rd_u8(src, mut c) else { return .None }
+        if idx8.to_u64() >= N_BULK_FILTER_SLOTS { return .None }
+        let .Some(st) = rd_stack(src, mut c, 99i32) else { return .None }
+        bulk[idx8.to_u64()] = st
+        i += 1u64
+    }
+    let .Some(sn8) = rd_u8(src, mut c) else { return .None }
+    let sn: u64 = sn8.to_u64()
+    if sn > MAX_SMART_FILTER_ENTRIES { return .None }
+    let ss: Vec<str> = Vec.with_capacity<str>(sn)
+    let si: u64 = 0u64
+    while si < sn {
+        let .Some(s) = rd_str(src, mut c, MAX_STR_BYTES) else { return .None }
+        ss.push(move s)
+        si += 1u64
+    }
+    let .Some(rn8) = rd_u8(src, mut c) else { return .None }
+    let rn: u64 = rn8.to_u64()
+    if rn > MAX_SMART_FILTER_ENTRIES { return .None }
+    let rs: Vec<InspectRule> = Vec.with_capacity<InspectRule>(rn)
+    let ri: u64 = 0u64
+    while ri < rn {
+        let .Some(sb) = rd_u8(src, mut c) else { return .None }
+        let .Some(op) = rd_u8(src, mut c) else { return .None }
+        let .Some(tg) = rd_i32(src, mut c) else { return .None }
+        if sb > 5u8 || op > 6u8 { return .None }
+        rs.push(InspectRule { subject: insp_subj_from_u8(sb), op: insp_op_from_u8(op), target: clamp_i32(tg, -1i32, 1_000_000i32) })
+        ri += 1u64
+    }
+    .Some(SmartFilterData { bulk: move bulk, strings: move ss, rules: move rs, match_all: ma })
+}
+
+/// Persistent state stored on `Camouflage`, `Sync`, and `Security` upgrades (`modularrouters:upgrade`).
+pub struct UpgradeData {
+    /// Canonical block-state string for `Camouflage Upgrade` (`""` when unset).
+    pub camo_state: str
+    /// Tuning tick offset for `Sync Upgrade` (default `1` matching upstream).
+    pub sync_tuning: i32
+    /// Owner of `Security Upgrade`.
+    pub owner: OwnerInfo
+    /// Up to 6 trusted players on `Security Upgrade`.
+    pub trusted: Vec<OwnerInfo>
+}
+
+/// Returns default `UpgradeData`.
+pub fn UpgradeData.default() -> UpgradeData {
+    UpgradeData {
+        camo_state: "",
+        sync_tuning: 1i32,
+        owner: OwnerInfo.empty(),
+        trusted: Vec.new<OwnerInfo>(),
+    }
+}
+
+/// Deep-clones an `UpgradeData`.
+pub fn UpgradeData.clone_data(d: UpgradeData) -> UpgradeData {
+    let ts: Vec<OwnerInfo> = Vec.with_capacity<OwnerInfo>(d.trusted.len())
+    let i: u64 = 0u64
+    while i < d.trusted.len() { ts.push(d.trusted[i].clone_info()); i += 1u64 }
+    UpgradeData {
+        camo_state: d.camo_state.clone(),
+        sync_tuning: d.sync_tuning,
+        owner: d.owner.clone_info(),
+        trusted: move ts,
+    }
+}
+
+/// Returns `true` when `d` is default/empty.
+@budget(max_heap_allocs: 0)
+pub fn UpgradeData.is_default(d: UpgradeData) -> bool {
+    d.camo_state.is_empty() && d.sync_tuning == 1i32 && !uuid_is_set(d.owner.uuid) && d.trusted.is_empty()
+}
+
+/// Encodes `UpgradeData`.
+pub fn encode_upgrade_data(d: UpgradeData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(MAGIC_UPGRADE)
+    wr_str(mut b, d.camo_state, MAX_STATE_NAME_BYTES)
+    wr_i32(mut b, d.sync_tuning)
+    wr_owner(mut b, d.owner)
+    let n: u64 = if d.trusted.len() > MAX_SECURITY_PLAYERS { MAX_SECURITY_PLAYERS } else { d.trusted.len() }
+    b.push_byte(n.to_u8())
+    let i: u64 = 0u64
+    while i < n { wr_owner(mut b, d.trusted[i]); i += 1u64 }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `UpgradeData` with strict bounds.
+pub fn decode_upgrade_data(src: [u8]) -> Option<UpgradeData> {
+    let c: ByteCur = cur_new()
+    let .Some(magic) = rd_u32(src, mut c) else { return .None }
+    if magic != MAGIC_UPGRADE { return .None }
+    let .Some(cs) = rd_str(src, mut c, MAX_STATE_NAME_BYTES) else { return .None }
+    let .Some(st) = rd_i32(src, mut c) else { return .None }
+    if st < 0i32 || st > 72_000i32 { return .None }
+    let .Some(own) = rd_owner(src, mut c) else { return .None }
+    let .Some(n8) = rd_u8(src, mut c) else { return .None }
+    let n: u64 = n8.to_u64()
+    if n > MAX_SECURITY_PLAYERS { return .None }
+    let ts: Vec<OwnerInfo> = Vec.with_capacity<OwnerInfo>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(t) = rd_owner(src, mut c) else { return .None }
+        ts.push(move t)
+        i += 1u64
+    }
+    .Some(UpgradeData { camo_state: move cs, sync_tuning: st, owner: move own, trusted: move ts })
+}
+
+/// Persistent router contents saved onto a broken `modular_router` item (`modularrouters:router`).
+pub struct SavedRouterData {
+    /// Redstone behavior.
+    pub redstone: RedstoneMode
+    /// Eco mode toggle.
+    pub eco_mode: bool
+    /// Buffer-item energy transfer direction.
+    pub energy_dir: EnergyDir
+    /// Stored FE energy.
+    pub energy: i64
+    /// 1-slot buffer (only kept inline when non-router and `<= MAX_INLINE_BUFFER_MCP1`).
+    pub buffer: SavedStack
+    /// 9 installed module slots.
+    pub modules: Vec<SavedStack>
+    /// 5 installed upgrade slots.
+    pub upgrades: Vec<SavedStack>
+}
+
+/// Returns `true` when a dropped router has nothing non-default to save.
+@budget(max_heap_allocs: 0)
+pub fn SavedRouterData.is_empty_default(d: SavedRouterData) -> bool {
+    d.redstone == .Always && !d.eco_mode && d.energy_dir == .FromRouter && d.energy <= 0i64
+        && d.buffer.is_empty() && all_stacks_empty(d.modules) && all_stacks_empty(d.upgrades)
+}
+
+/// Encodes `SavedRouterData`.
+pub fn encode_saved_router(d: SavedRouterData) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_u32_le(MAGIC_ROUTER)
+    b.push_byte(rs_mode_to_u8(d.redstone))
+    wr_bool(mut b, d.eco_mode)
+    b.push_byte(energy_dir_to_u8(d.energy_dir))
+    wr_i64(mut b, d.energy)
+    wr_stack(mut b, d.buffer)
+    wr_stack_vec(mut b, d.modules)
+    wr_stack_vec(mut b, d.upgrades)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `SavedRouterData` with strict bounds.
+pub fn decode_saved_router(src: [u8]) -> Option<SavedRouterData> {
+    let c: ByteCur = cur_new()
+    let .Some(magic) = rd_u32(src, mut c) else { return .None }
+    if magic != MAGIC_ROUTER { return .None }
+    let .Some(rs) = rd_u8(src, mut c) else { return .None }
+    let .Some(eco) = rd_bool(src, mut c) else { return .None }
+    let .Some(ed) = rd_u8(src, mut c) else { return .None }
+    let .Some(en) = rd_i64(src, mut c) else { return .None }
+    if rs > 4u8 || ed > 2u8 || en < 0i64 { return .None }
+    let .Some(buf) = rd_stack(src, mut c, 99i32) else { return .None }
+    let .Some(mods) = rd_stack_vec(src, mut c, N_MODULE_SLOTS, 64i32) else { return .None }
+    let .Some(upgs) = rd_stack_vec(src, mut c, N_UPGRADE_SLOTS, 64i32) else { return .None }
+    .Some(SavedRouterData {
+        redstone: rs_mode_from_u8(rs),
+        eco_mode: eco,
+        energy_dir: energy_dir_from_u8(ed),
+        energy: en,
+        buffer: move buf,
+        modules: move mods,
+        upgrades: move upgs,
+    })
+}
+
+/// Encodes up to 4 augment stacks for `COMP_KEY_RESET_REFUND`.
+pub fn encode_reset_refund(augs: Vec<SavedStack>) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u32_le(MAGIC_REFUND)
+    wr_stack_vec(mut b, augs)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `COMP_KEY_RESET_REFUND`.
+pub fn decode_reset_refund(src: [u8]) -> Option<Vec<SavedStack>> {
+    let c: ByteCur = cur_new()
+    let .Some(magic) = rd_u32(src, mut c) else { return .None }
+    if magic != MAGIC_REFUND { return .None }
+    rd_stack_vec(src, mut c, N_AUGMENT_SLOTS, 64i32)
+}
+
+/// Reads `ModuleData` from a `SavedStack`'s `mcp1` bytes (or default when absent/invalid).
+pub fn read_module_from_mcp1(mcp1: [u8]) -> ModuleData {
+    match mcp1_get_key(mcp1, COMP_KEY_MODULE) {
+        .Some(pl) => decode_module_data(pl.view_of()) ?? ModuleData.default(),
+        .None => ModuleData.default(),
+    }
+}
+
+/// Reads `SmartFilterData` from `mcp1` bytes.
+pub fn read_filter_from_mcp1(mcp1: [u8], kind: FilterKind) -> SmartFilterData {
+    match mcp1_get_key(mcp1, COMP_KEY_FILTER) {
+        .Some(pl) => decode_filter_data(pl.view_of(), kind) ?? SmartFilterData.default(kind),
+        .None => SmartFilterData.default(kind),
+    }
+}
+
+/// Reads `UpgradeData` from `mcp1` bytes.
+pub fn read_upgrade_from_mcp1(mcp1: [u8]) -> UpgradeData {
+    match mcp1_get_key(mcp1, COMP_KEY_UPGRADE) {
+        .Some(pl) => decode_upgrade_data(pl.view_of()) ?? UpgradeData.default(),
+        .None => UpgradeData.default(),
+    }
+}
+
+/// Reads `SavedRouterData` from `mcp1` bytes.
+pub fn read_router_from_mcp1(mcp1: [u8]) -> Option<SavedRouterData> {
+    let .Some(pl) = mcp1_get_key(mcp1, COMP_KEY_ROUTER) else { return .None }
+    decode_saved_router(pl.view_of())
+}
+
+/// Writes `ModuleData` onto `s.mcp1` (pure, no host call; resets `s.meta_id` to `0`).
+pub fn write_module_to_saved(mut s: SavedStack, d: ModuleData) -> bool {
+    let next: Option<Vec<u8>> = if d.is_default() {
+        mcp1_set_key(s.mcp1.view_of(), COMP_KEY_MODULE, .None)
+    } else {
+        let enc: Vec<u8> = encode_module_data(d)
+        mcp1_set_key(s.mcp1.view_of(), COMP_KEY_MODULE, .Some(enc.view_of()))
+    }
+    let .Some(nb) = next else { return false }
+    s.mcp1 = nb
+    s.meta_id = 0u32
+    true
+}
+
+/// Writes `ModuleData` onto `s` AND updates `minecraft:custom_model_data` for
+/// `distributor_module` / `energy_distributor_module` pull-mode icons on the server.
+pub fn write_module_to_saved_live(mut s: SavedStack, mk: ModuleKind, d: ModuleData) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !write_module_to_saved(mut s, d) { return false }
+    if module_has_pull_icon(mk) {
+        let pull: bool = d.params.dist_dir == .ToRouter
+        let base_mid: u32 = intern_mcp1_server(s.mcp1.view_of()) ?? 0u32
+        let snbt: str = if pull {
+            "{\"minecraft:custom_model_data\":{strings:[\"to_router\"]}}"
+        } else {
+            "{\"!minecraft:custom_model_data\":{}}"
+        }
+        let next_mid: u32 = marrow.WorldWrite.component_intern_snbt(base_mid, marrow.SNBT_ITEM_COMPONENTS, snbt)
+        if next_mid != marrow.META_ID_INVALID {
+            s.meta_id = next_mid
+            if read_host_mcp1(next_mid) is .Some(raw) {
+                s.mcp1 = raw
+            }
+            return true
+        }
+    }
+    if intern_mcp1_server(s.mcp1.view_of()) is .Some(mid) {
+        s.meta_id = mid
+    }
+    true
+}
+
+/// Writes `SmartFilterData` onto `s.mcp1`.
+pub fn write_filter_to_saved(mut s: SavedStack, d: SmartFilterData) -> bool {
+    let next: Option<Vec<u8>> = if d.is_default() {
+        mcp1_set_key(s.mcp1.view_of(), COMP_KEY_FILTER, .None)
+    } else {
+        let enc: Vec<u8> = encode_filter_data(d)
+        mcp1_set_key(s.mcp1.view_of(), COMP_KEY_FILTER, .Some(enc.view_of()))
+    }
+    let .Some(nb) = next else { return false }
+    s.mcp1 = nb
+    s.meta_id = 0u32
+    true
+}
+
+/// Writes `UpgradeData` onto `s.mcp1`.
+pub fn write_upgrade_to_saved(mut s: SavedStack, d: UpgradeData) -> bool {
+    let next: Option<Vec<u8>> = if d.is_default() {
+        mcp1_set_key(s.mcp1.view_of(), COMP_KEY_UPGRADE, .None)
+    } else {
+        let enc: Vec<u8> = encode_upgrade_data(d)
+        mcp1_set_key(s.mcp1.view_of(), COMP_KEY_UPGRADE, .Some(enc.view_of()))
+    }
+    let .Some(nb) = next else { return false }
+    s.mcp1 = nb
+    s.meta_id = 0u32
+    true
+}
+
+/// Fluid snapshot inside a single item stack (vanilla bucket or `marrow:fluid` container).
+@derive(Copy, Eq)
+pub struct ItemFluidInfo {
+    /// Canonical fluid hash (`0` when empty).
+    pub fluid_hash: u64
+    /// Current fluid amount in mB.
+    pub amount: i64
+    /// Capacity in mB.
+    pub capacity: i64
+    /// `true` when backed by a vanilla bucket (must transfer in exact `1000` mB steps, `count == 1`).
+    pub is_bucket: bool
+}
+
+/// Inspects a `SavedStack` for vanilla bucket or canonical `marrow:fluid` (`24 B`: hash, amount, cap) storage.
+pub fn inspect_item_fluid(ids: IdCache, s: SavedStack) -> Option<ItemFluidInfo> {
+    if s.is_empty() || s.count != 1i32 { return .None }
+    if s.item_hash == ids.bucket {
+        return .Some(ItemFluidInfo { fluid_hash: 0u64, amount: 0i64, capacity: BUCKET_VOLUME, is_bucket: true })
+    }
+    if s.item_hash == ids.water_bucket {
+        return .Some(ItemFluidInfo { fluid_hash: ids.fluid_water, amount: BUCKET_VOLUME, capacity: BUCKET_VOLUME, is_bucket: true })
+    }
+    if s.item_hash == ids.lava_bucket {
+        return .Some(ItemFluidInfo { fluid_hash: ids.fluid_lava, amount: BUCKET_VOLUME, capacity: BUCKET_VOLUME, is_bucket: true })
+    }
+    if s.item_hash == ids.powder_snow_bucket {
+        return .Some(ItemFluidInfo { fluid_hash: ids.powder_snow, amount: BUCKET_VOLUME, capacity: BUCKET_VOLUME, is_bucket: true })
+    }
+    if mcp1_get_key(s.mcp1.view_of(), component.KEY_FLUID) is .Some(raw) {
+        if raw.len() >= 24u64 {
+            let fh: u64 = wire.get_u64_le(raw.view_of(), 0u64)
+            let amt: i64 = wire.get_i64_le(raw.view_of(), 8u64)
+            let cap: i64 = wire.get_i64_le(raw.view_of(), 16u64)
+            if cap > 0i64 && amt >= 0i64 && amt <= cap {
+                return .Some(ItemFluidInfo { fluid_hash: if amt > 0i64 { fh } else { 0u64 }, amount: amt, capacity: cap, is_bucket: false })
+            }
+        }
+    }
+    .None
+}
+
+/// Inserts up to `amount` mB of `fluid_hash` into `s` (single-item bucket or `marrow:fluid` container).
+pub fn item_fluid_insert(ids: IdCache, mut s: SavedStack, fluid_hash: u64, amount: i64, simulate: bool) -> i64 {
+    if fluid_hash == 0u64 || amount <= 0i64 { return 0i64 }
+    let .Some(info) = inspect_item_fluid(ids, s) else { return 0i64 }
+    if info.is_bucket {
+        if info.amount != 0i64 || amount < BUCKET_VOLUME { return 0i64 }
+        let filled: u64 = if fluid_hash == ids.fluid_water {
+            ids.water_bucket
+        } else if fluid_hash == ids.fluid_lava {
+            ids.lava_bucket
+        } else if fluid_hash == ids.powder_snow {
+            ids.powder_snow_bucket
+        } else {
+            0u64
+        }
+        if filled == 0u64 { return 0i64 }
+        if !simulate {
+            s.item_hash = filled
+            s.count = 1i32
+            s.meta_id = 0u32
+        }
+        return BUCKET_VOLUME
+    }
+    if info.amount > 0i64 && info.fluid_hash != fluid_hash { return 0i64 }
+    let space: i64 = info.capacity - info.amount
+    let moved: i64 = if amount < space { amount } else { space }
+    if moved <= 0i64 { return 0i64 }
+    if !simulate {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+        b.push_u64_le(fluid_hash)
+        wr_i64(mut b, info.amount + moved)
+        wr_i64(mut b, info.capacity)
+        if mcp1_set_key(s.mcp1.view_of(), component.KEY_FLUID, .Some(b.view_of())) is .Some(nb) {
+            s.mcp1 = nb
+            s.meta_id = 0u32
+        } else {
+            return 0i64
+        }
+    }
+    moved
+}
+
+/// Extracts up to `max_amount` mB (matching `want_fluid` or any if `0`) from `s`.
+/// Returns `(fluid_hash, moved_mb)`.
+pub fn item_fluid_extract(ids: IdCache, mut s: SavedStack, want_fluid: u64, max_amount: i64, simulate: bool) -> (u64, i64) {
+    if max_amount <= 0i64 { return (0u64, 0i64) }
+    let .Some(info) = inspect_item_fluid(ids, s) else { return (0u64, 0i64) }
+    if info.amount <= 0i64 || info.fluid_hash == 0u64 { return (0u64, 0i64) }
+    if want_fluid != 0u64 && info.fluid_hash != want_fluid { return (0u64, 0i64) }
+    if info.is_bucket {
+        if max_amount < BUCKET_VOLUME { return (0u64, 0i64) }
+        if !simulate {
+            s.item_hash = ids.bucket
+            s.count = 1i32
+            s.meta_id = 0u32
+        }
+        return (info.fluid_hash, BUCKET_VOLUME)
+    }
+    let moved: i64 = if max_amount < info.amount { max_amount } else { info.amount }
+    if !simulate {
+        let rem: i64 = info.amount - moved
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+        b.push_u64_le(if rem > 0i64 { info.fluid_hash } else { 0u64 })
+        wr_i64(mut b, rem)
+        wr_i64(mut b, info.capacity)
+        if mcp1_set_key(s.mcp1.view_of(), component.KEY_FLUID, .Some(b.view_of())) is .Some(nb) {
+            s.mcp1 = nb
+            s.meta_id = 0u32
+        } else {
+            return (0u64, 0i64)
+        }
+    }
+    (info.fluid_hash, moved)
+}
+
+/// Reads `(energy, capacity)` from a `SavedStack` carrying `marrow:energy` (and optional `marrow:energy_cap`).
+pub fn inspect_item_energy(s: SavedStack) -> Option<(i64, i64)> {
+    if s.is_empty() || s.count != 1i32 { return .None }
+    let .Some(raw) = mcp1_get_key(s.mcp1.view_of(), component.KEY_ENERGY) else { return .None }
+    let .Some(amt) = component.decode_energy_i64(raw.view_of()) else { return .None }
+    let cap: i64 = match mcp1_get_key(s.mcp1.view_of(), "marrow:energy_cap") {
+        .Some(cr) => component.decode_energy_i64(cr.view_of()) ?? 0i64,
+        .None => 0i64,
+    }
+    let safe_amt: i64 = if amt < 0i64 { 0i64 } else { amt }
+    .Some((safe_amt, if cap < 0i64 { 0i64 } else { cap }))
+}
+
+/// Writes a new `marrow:energy` amount onto `s.mcp1`.
+pub fn set_item_energy(mut s: SavedStack, amount: i64) -> bool {
+    let ep: Vec<u8> = component.encode_energy_i64(if amount < 0i64 { 0i64 } else { amount })
+    let .Some(nb) = mcp1_set_key(s.mcp1.view_of(), component.KEY_ENERGY, .Some(ep.view_of())) else { return false }
+    s.mcp1 = nb
+    s.meta_id = 0u32
+    true
+}
+
+/// Extracts the base block ID (`"ns:path"`) from a canonical block-state string (`"ns:path[a=b]"`).
+pub fn state_base_id(state_name: str) -> str {
+    let idx: u64 = try { state_name.find("[")? } catch { NotFound { .. } => return state_name.clone() }
+    state_name[0u64..idx].clone()
+}
+
+/// Extracts the namespace from `"ns:path"` (returns `"minecraft"` when no colon).
+pub fn id_namespace(full: str) -> str {
+    let idx: u64 = try { full.find(":")? } catch { NotFound { .. } => return "minecraft" }
+    full[0u64..idx].clone()
+}
+
+/// Extracts the path from `"ns:path"`.
+pub fn id_path(full: str) -> str {
+    let idx: u64 = try { full.find(":")? } catch { NotFound { .. } => return full.clone() }
+    if idx + 1u64 >= full.len() { return "" }
+    full[idx + 1u64..full.len()].clone()
+}
+
+/// Formats a `path` like `"oak_planks"` into `"Oak Planks"` as a fallback when no locale entry exists.
+pub fn pretty_path(full: str) -> str {
+    let p: str = id_path(state_base_id(full))
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len())
+    let cap_next: bool = true
+    let i: u64 = 0u64
+    while i < p.len() {
+        let ch: u8 = p.byte(i)
+        if ch == '_' || ch == '/' {
+            b.push_byte(' ')
+            cap_next = true
+        } else if cap_next && ch >= 'a' && ch <= 'z' {
+            b.push_byte(ch - 32u8)
+            cap_next = false
+        } else {
+            b.push_byte(ch)
+            cap_next = false
+        }
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => p }
+}

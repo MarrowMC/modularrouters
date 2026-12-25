@@ -1,0 +1,603 @@
+namespace modularrouters
+
+// Clean-room, ReDoS-immune Thompson NFA regex engine for the Regex Filter.
+// Case-insensitive ASCII, unanchored `find()` semantics (matching upstream
+// `Pattern.compile(r, CASE_INSENSITIVE).matcher(path).find()`), supporting:
+// literals, `.`, `^`, `$`, `|`, `(...)`, `(?:...)`, `*`, `+`, `?`,
+// `{m}`, `{m,}`, `{m,n}` (bounded), `[abc]`, `[^a-z]`, and escapes
+// `\d`, `\D`, `\w`, `\W`, `\s`, `\S`, plus escaped metacharacters.
+//
+// Zero backtracking: execution uses a 256-bit state bitset (`[u64; 4]`) and
+// runs in O(|states| * |text|) with a strict step cap and zero heap allocations
+// inside `regex_find_compiled`.
+
+/// Maximum regex pattern length in bytes.
+pub const REGEX_MAX_PATTERN_BYTES: u64 = 256u64
+/// Maximum compiled NFA instruction count (fits in `[u64; 4]` bitset).
+pub const REGEX_MAX_STATES: u64 = 256u64
+/// Maximum input text length matched by `regex_find_compiled`.
+pub const REGEX_MAX_TEXT_BYTES: u64 = 256u64
+/// Maximum character classes per compiled regex.
+pub const REGEX_MAX_CLASSES: u64 = 64u64
+/// Maximum `{m,n}` repetition bound.
+pub const REGEX_MAX_REPEAT: u32 = 32u32
+/// Maximum grouping nesting depth.
+pub const REGEX_MAX_DEPTH: u32 = 16u32
+
+priv const OP_MATCH: u8 = 0u8
+priv const OP_CHAR: u8 = 1u8
+priv const OP_ANY: u8 = 2u8
+priv const OP_CLASS: u8 = 3u8
+priv const OP_SPLIT: u8 = 4u8
+priv const OP_JMP: u8 = 5u8
+priv const OP_BOL: u8 = 6u8
+priv const OP_EOL: u8 = 7u8
+
+/// One Thompson NFA instruction.
+@derive(Copy, Eq)
+pub struct RegexInst {
+    /// Opcode (`OP_*`).
+    pub op: u8
+    /// Lowercase ASCII byte (for `OP_CHAR`) or class index (for `OP_CLASS`).
+    pub arg: u8
+    /// Primary target state index.
+    pub out1: u16
+    /// Secondary target state index (for `OP_SPLIT`).
+    pub out2: u16
+}
+
+/// 256-bit ASCII/byte membership set for `[...]` and `\d`/`\w`/`\s`.
+@derive(Copy, Eq)
+pub struct ByteClass {
+    /// Four 64-bit words covering bytes `0..=255`.
+    pub bits: [u64; 4]
+}
+
+/// Compiled, immutable, ReDoS-safe Thompson NFA.
+pub struct CompiledRegex {
+    /// NFA instruction tape (`len <= REGEX_MAX_STATES`).
+    pub insts: Vec<RegexInst>
+    /// Byte class table (`len <= REGEX_MAX_CLASSES`).
+    pub classes: Vec<ByteClass>
+    /// Entry state index.
+    pub start: u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_set(mut bc: ByteClass, b: u8) {
+    let w: u64 = (b >> 6u8).to_u64()
+    let bit: u64 = 1u64 << (b & 63u8).to_u64()
+    bc.bits[w] = bc.bits[w] | bit
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_set_ci(mut bc: ByteClass, b: u8) {
+    bc_set(mut bc, b)
+    if b >= 'a' && b <= 'z' { bc_set(mut bc, b - 32u8) }
+    if b >= 'A' && b <= 'Z' { bc_set(mut bc, b + 32u8) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_has(bc: ByteClass, b: u8) -> bool {
+    let w: u64 = (b >> 6u8).to_u64()
+    let bit: u64 = 1u64 << (b & 63u8).to_u64()
+    (bc.bits[w] & bit) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_invert(mut bc: ByteClass) {
+    bc.bits[0u64] = ~bc.bits[0u64]
+    bc.bits[1u64] = ~bc.bits[1u64]
+    bc.bits[2u64] = ~bc.bits[2u64]
+    bc.bits[3u64] = ~bc.bits[3u64]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_add_escape(mut bc: ByteClass, esc: u8) -> bool {
+    if esc == 'd' || esc == 'D' {
+        let tmp: ByteClass = ByteClass { bits: [0u64; 4] }
+        let c: u8 = '0'
+        while c <= '9' { bc_set(mut tmp, c); c += 1u8 }
+        if esc == 'D' { bc_invert(mut tmp) }
+        bc.bits[0u64] |= tmp.bits[0u64]; bc.bits[1u64] |= tmp.bits[1u64]
+        bc.bits[2u64] |= tmp.bits[2u64]; bc.bits[3u64] |= tmp.bits[3u64]
+        return true
+    }
+    if esc == 'w' || esc == 'W' {
+        let tmp: ByteClass = ByteClass { bits: [0u64; 4] }
+        let c: u8 = '0'
+        while c <= '9' { bc_set(mut tmp, c); c += 1u8 }
+        let a: u8 = 'a'
+        while a <= 'z' { bc_set_ci(mut tmp, a); a += 1u8 }
+        bc_set(mut tmp, '_')
+        if esc == 'W' { bc_invert(mut tmp) }
+        bc.bits[0u64] |= tmp.bits[0u64]; bc.bits[1u64] |= tmp.bits[1u64]
+        bc.bits[2u64] |= tmp.bits[2u64]; bc.bits[3u64] |= tmp.bits[3u64]
+        return true
+    }
+    if esc == 's' || esc == 'S' {
+        let tmp: ByteClass = ByteClass { bits: [0u64; 4] }
+        bc_set(mut tmp, ' '); bc_set(mut tmp, '\t'); bc_set(mut tmp, '\n'); bc_set(mut tmp, '\r')
+        if esc == 'S' { bc_invert(mut tmp) }
+        bc.bits[0u64] |= tmp.bits[0u64]; bc.bits[1u64] |= tmp.bits[1u64]
+        bc.bits[2u64] |= tmp.bits[2u64]; bc.bits[3u64] |= tmp.bits[3u64]
+        return true
+    }
+    false
+}
+
+priv struct RxParser {
+    priv pat: str
+    priv pos: u64
+    priv insts: Vec<RegexInst>
+    priv classes: Vec<ByteClass>
+    priv ok: bool
+}
+
+priv struct RxFrag {
+    priv start: u16
+    priv end_jmp: u16
+}
+
+priv fn rx_emit(mut p: RxParser, op: u8, arg: u8, out1: u16, out2: u16) -> u16 {
+    if p.insts.len() >= REGEX_MAX_STATES {
+        p.ok = false
+        return 0u16
+    }
+    let idx: u16 = p.insts.len().to_u16()
+    p.insts.push(RegexInst { op: op, arg: arg, out1: out1, out2: out2 })
+    idx
+}
+
+priv fn rx_add_class(mut p: RxParser, bc: ByteClass) -> u8 {
+    if p.classes.len() >= REGEX_MAX_CLASSES {
+        p.ok = false
+        return 0u8
+    }
+    let idx: u8 = p.classes.len().to_u8()
+    p.classes.push(bc)
+    idx
+}
+
+// Each fragment ends at a single `OP_JMP` sink node (`end_jmp`) whose `out1` is
+// patched to the next fragment's `start`. Simple, flat, zero dangling-list bugs.
+priv fn rx_patch(mut p: RxParser, sink: u16, target: u16) {
+    if !p.ok { return }
+    let i: u64 = sink.to_u64()
+    if i < p.insts.len() {
+        p.insts[i].out1 = target
+    }
+}
+
+priv fn rx_empty(mut p: RxParser) -> RxFrag {
+    let s: u16 = rx_emit(mut p, OP_JMP, 0u8, 0u16, 0u16)
+    RxFrag { start: s, end_jmp: s }
+}
+
+priv fn rx_single(mut p: RxParser, op: u8, arg: u8) -> RxFrag {
+    let sink: u16 = rx_emit(mut p, OP_JMP, 0u8, 0u16, 0u16)
+    let s: u16 = rx_emit(mut p, op, arg, sink, 0u16)
+    RxFrag { start: s, end_jmp: sink }
+}
+
+priv fn rx_parse_class(mut p: RxParser) -> RxFrag {
+    p.pos += 1u64 // consume '['
+    let n: u64 = p.pat.len()
+    let neg: bool = false
+    if p.pos < n && p.pat.byte(p.pos) == '^' {
+        neg = true
+        p.pos += 1u64
+    }
+    let bc: ByteClass = ByteClass { bits: [0u64; 4] }
+    let first: bool = true
+    let closed: bool = false
+    while p.pos < n {
+        let b: u8 = p.pat.byte(p.pos)
+        if b == ']' && !first {
+            p.pos += 1u64
+            closed = true
+            break
+        }
+        first = false
+        let ch: u8 = b
+        let is_esc_class: bool = false
+        if b == '\\' {
+            p.pos += 1u64
+            if p.pos >= n { p.ok = false; return rx_empty(mut p) }
+            let e: u8 = p.pat.byte(p.pos)
+            p.pos += 1u64
+            if bc_add_escape(mut bc, e) {
+                is_esc_class = true
+            } else {
+                ch = if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'r' { '\r' } else { e }
+            }
+        } else {
+            p.pos += 1u64
+        }
+        if !is_esc_class {
+            if p.pos + 1u64 < n && p.pat.byte(p.pos) == '-' && p.pat.byte(p.pos + 1u64) != ']' {
+                p.pos += 1u64 // consume '-'
+                let hi: u8 = p.pat.byte(p.pos)
+                if hi == '\\' {
+                    p.pos += 1u64
+                    if p.pos >= n { p.ok = false; return rx_empty(mut p) }
+                    hi = p.pat.byte(p.pos)
+                }
+                p.pos += 1u64
+                if hi < ch { p.ok = false; return rx_empty(mut p) }
+                let cur: u16 = ch.to_u16()
+                let end: u16 = hi.to_u16()
+                while cur <= end {
+                    bc_set_ci(mut bc, cur.to_u8())
+                    cur += 1u16
+                }
+            } else {
+                bc_set_ci(mut bc, ch)
+            }
+        }
+    }
+    if !closed { p.ok = false; return rx_empty(mut p) }
+    if neg { bc_invert(mut bc) }
+    let ci: u8 = rx_add_class(mut p, bc)
+    rx_single(mut p, OP_CLASS, ci)
+}
+
+priv fn rx_parse_atom(mut p: RxParser, depth: u32) -> Option<RxFrag> {
+    if !p.ok || p.pos >= p.pat.len() { return .None }
+    let b: u8 = p.pat.byte(p.pos)
+    if b == ')' || b == '|' { return .None }
+    if b == '*' || b == '+' || b == '?' || b == '{' {
+        p.ok = false
+        return .None
+    }
+    if b == '(' {
+        if depth >= REGEX_MAX_DEPTH { p.ok = false; return .None }
+        p.pos += 1u64
+        // Support non-capturing `(?:...)`; reject lookarounds/flags we do not evaluate.
+        if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' {
+            if p.pos + 1u64 < p.pat.len() && p.pat.byte(p.pos + 1u64) == ':' {
+                p.pos += 2u64
+            } else {
+                p.ok = false
+                return .None
+            }
+        }
+        let inner: RxFrag = rx_parse_alt(mut p, depth + 1u32)
+        if !p.ok || p.pos >= p.pat.len() || p.pat.byte(p.pos) != ')' {
+            p.ok = false
+            return .None
+        }
+        p.pos += 1u64
+        return .Some(inner)
+    }
+    if b == '[' {
+        return .Some(rx_parse_class(mut p))
+    }
+    if b == '.' {
+        p.pos += 1u64
+        return .Some(rx_single(mut p, OP_ANY, 0u8))
+    }
+    if b == '^' {
+        p.pos += 1u64
+        return .Some(rx_single(mut p, OP_BOL, 0u8))
+    }
+    if b == '$' {
+        p.pos += 1u64
+        return .Some(rx_single(mut p, OP_EOL, 0u8))
+    }
+    if b == '\\' {
+        p.pos += 1u64
+        if p.pos >= p.pat.len() { p.ok = false; return .None }
+        let e: u8 = p.pat.byte(p.pos)
+        p.pos += 1u64
+        let bc: ByteClass = ByteClass { bits: [0u64; 4] }
+        if bc_add_escape(mut bc, e) {
+            let ci: u8 = rx_add_class(mut p, bc)
+            return .Some(rx_single(mut p, OP_CLASS, ci))
+        }
+        let lit: u8 = if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'r' { '\r' } else { e }
+        return .Some(rx_single(mut p, OP_CHAR, ascii_lower(lit)))
+    }
+    p.pos += 1u64
+    .Some(rx_single(mut p, OP_CHAR, ascii_lower(b)))
+}
+
+priv fn rx_parse_uint(mut p: RxParser) -> Option<u32> {
+    let n: u64 = p.pat.len()
+    let start: u64 = p.pos
+    let acc: u32 = 0u32
+    while p.pos < n {
+        let b: u8 = p.pat.byte(p.pos)
+        if b < '0' || b > '9' { break }
+        acc = acc * 10u32 + (b - '0').to_u32()
+        if acc > REGEX_MAX_REPEAT { return .None }
+        p.pos += 1u64
+    }
+    if p.pos == start { .None } else { .Some(acc) }
+}
+
+priv fn rx_apply_star(mut p: RxParser, f: RxFrag) -> RxFrag {
+    let sink: u16 = rx_emit(mut p, OP_JMP, 0u8, 0u16, 0u16)
+    let sp: u16 = rx_emit(mut p, OP_SPLIT, 0u8, f.start, sink)
+    rx_patch(mut p, f.end_jmp, sp)
+    RxFrag { start: sp, end_jmp: sink }
+}
+
+priv fn rx_apply_plus(mut p: RxParser, f: RxFrag) -> RxFrag {
+    let sink: u16 = rx_emit(mut p, OP_JMP, 0u8, 0u16, 0u16)
+    let sp: u16 = rx_emit(mut p, OP_SPLIT, 0u8, f.start, sink)
+    rx_patch(mut p, f.end_jmp, sp)
+    RxFrag { start: f.start, end_jmp: sink }
+}
+
+priv fn rx_apply_opt(mut p: RxParser, f: RxFrag) -> RxFrag {
+    let sink: u16 = rx_emit(mut p, OP_JMP, 0u8, 0u16, 0u16)
+    let sp: u16 = rx_emit(mut p, OP_SPLIT, 0u8, f.start, sink)
+    rx_patch(mut p, f.end_jmp, sink)
+    RxFrag { start: sp, end_jmp: sink }
+}
+
+priv fn rx_parse_quant(mut p: RxParser, depth: u32) -> Option<RxFrag> {
+    let atom_start: u64 = p.pos
+    let .Some(f) = rx_parse_atom(mut p, depth) else { return .None }
+    if !p.ok || p.pos >= p.pat.len() { return .Some(f) }
+    let q: u8 = p.pat.byte(p.pos)
+    if q == '*' {
+        p.pos += 1u64
+        if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' { p.pos += 1u64 }
+        return .Some(rx_apply_star(mut p, f))
+    }
+    if q == '+' {
+        p.pos += 1u64
+        if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' { p.pos += 1u64 }
+        return .Some(rx_apply_plus(mut p, f))
+    }
+    if q == '?' {
+        p.pos += 1u64
+        if p.pos < p.pat.len() && p.pat.byte(p.pos) == '?' { p.pos += 1u64 }
+        return .Some(rx_apply_opt(mut p, f))
+    }
+    if q == '{' {
+        p.pos += 1u64
+        let .Some(min_r) = rx_parse_uint(mut p) else { p.ok = false; return .None }
+        let max_r: u32 = min_r
+        let unbounded: bool = false
+        if p.pos < p.pat.len() && p.pat.byte(p.pos) == ',' {
+            p.pos += 1u64
+            if p.pos < p.pat.len() && p.pat.byte(p.pos) == '}' {
+                unbounded = true
+            } else {
+                let .Some(mx) = rx_parse_uint(mut p) else { p.ok = false; return .None }
+                if mx < min_r { p.ok = false; return .None }
+                max_r = mx
+            }
+        }
+        if p.pos >= p.pat.len() || p.pat.byte(p.pos) != '}' { p.ok = false; return .None }
+        p.pos += 1u64
+        let after_q: u64 = p.pos
+        if min_r == 0u32 && !unbounded && max_r == 0u32 {
+            return .Some(rx_empty(mut p))
+        }
+        // Build chain by re-parsing the atom slice within the strict 256-state cap.
+        let acc: RxFrag = if min_r == 0u32 {
+            if unbounded {
+                rx_apply_star(mut p, f)
+            } else {
+                rx_apply_opt(mut p, f)
+            }
+        } else {
+            f
+        }
+        let k: u32 = 1u32
+        while k < min_r && p.ok {
+            p.pos = atom_start
+            let .Some(next_f) = rx_parse_atom(mut p, depth) else { p.ok = false; return .None }
+            rx_patch(mut p, acc.end_jmp, next_f.start)
+            acc = RxFrag { start: acc.start, end_jmp: next_f.end_jmp }
+            k += 1u32
+        }
+        if unbounded && min_r > 0u32 && p.ok {
+            p.pos = atom_start
+            let .Some(tail_f) = rx_parse_atom(mut p, depth) else { p.ok = false; return .None }
+            let st: RxFrag = rx_apply_star(mut p, tail_f)
+            rx_patch(mut p, acc.end_jmp, st.start)
+            acc = RxFrag { start: acc.start, end_jmp: st.end_jmp }
+        } else if !unbounded {
+            let opt_start: u32 = if min_r == 0u32 { 1u32 } else { min_r }
+            let j: u32 = opt_start
+            while j < max_r && p.ok {
+                p.pos = atom_start
+                let .Some(opt_a) = rx_parse_atom(mut p, depth) else { p.ok = false; return .None }
+                let opt_f: RxFrag = rx_apply_opt(mut p, opt_a)
+                rx_patch(mut p, acc.end_jmp, opt_f.start)
+                acc = RxFrag { start: acc.start, end_jmp: opt_f.end_jmp }
+                j += 1u32
+            }
+        }
+        p.pos = after_q
+        return .Some(acc)
+    }
+    .Some(f)
+}
+
+priv fn rx_parse_concat(mut p: RxParser, depth: u32) -> RxFrag {
+    let has_any: bool = false
+    let acc: RxFrag = RxFrag { start: 0u16, end_jmp: 0u16 }
+    while p.ok && p.pos < p.pat.len() {
+        let .Some(f) = rx_parse_quant(mut p, depth) else { break }
+        if !has_any {
+            acc = f
+            has_any = true
+        } else {
+            rx_patch(mut p, acc.end_jmp, f.start)
+            acc = RxFrag { start: acc.start, end_jmp: f.end_jmp }
+        }
+    }
+    if !has_any { rx_empty(mut p) } else { acc }
+}
+
+priv fn rx_parse_alt(mut p: RxParser, depth: u32) -> RxFrag {
+    let left: RxFrag = rx_parse_concat(mut p, depth)
+    while p.ok && p.pos < p.pat.len() && p.pat.byte(p.pos) == '|' {
+        p.pos += 1u64
+        let right: RxFrag = rx_parse_concat(mut p, depth)
+        let sink: u16 = rx_emit(mut p, OP_JMP, 0u8, 0u16, 0u16)
+        let sp: u16 = rx_emit(mut p, OP_SPLIT, 0u8, left.start, right.start)
+        rx_patch(mut p, left.end_jmp, sink)
+        rx_patch(mut p, right.end_jmp, sink)
+        left = RxFrag { start: sp, end_jmp: sink }
+    }
+    left
+}
+
+/// Compiles `pattern` into a bounded, ReDoS-safe `CompiledRegex`, or `.None` if invalid or too large.
+pub fn regex_compile(pattern: str) -> Option<CompiledRegex> {
+    if pattern.len() > REGEX_MAX_PATTERN_BYTES { return .None }
+    let p: RxParser = RxParser {
+        pat: pattern.clone(),
+        pos: 0u64,
+        insts: Vec.new<RegexInst>(),
+        classes: Vec.new<ByteClass>(),
+        ok: true,
+    }
+    let body: RxFrag = rx_parse_alt(mut p, 0u32)
+    if !p.ok || p.pos != p.pat.len() { return .None }
+    let m: u16 = rx_emit(mut p, OP_MATCH, 0u8, 0u16, 0u16)
+    if !p.ok { return .None }
+    rx_patch(mut p, body.end_jmp, m)
+    .Some(CompiledRegex {
+        insts: move p.insts,
+        classes: move p.classes,
+        start: body.start,
+    })
+}
+
+/// Returns `true` when `pattern` is a valid, bounded regex accepted by `regex_compile`.
+pub fn regex_validate(pattern: str) -> bool {
+    !pattern.is_empty() && regex_compile(pattern).is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_has(s: [u64; 4], idx: u16) -> bool {
+    let w: u64 = (idx >> 6u16).to_u64()
+    let bit: u64 = 1u64 << (idx & 63u16).to_u64()
+    (s[w] & bit) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_add(mut s: [u64; 4], idx: u16) {
+    let w: u64 = (idx >> 6u16).to_u64()
+    let bit: u64 = 1u64 << (idx & 63u16).to_u64()
+    s[w] = s[w] | bit
+}
+
+@budget(max_heap_allocs: 0)
+priv fn add_eps_closure(
+    insts: [RegexInst],
+    mut dst: [u64; 4],
+    seed: u16,
+    at_bol: bool,
+    at_eol: bool,
+) -> bool {
+    let n: u64 = insts.len()
+    let stack: [u16; 256] = [0u16; 256]
+    let sp: u64 = 0u64
+    if seed.to_u64() < n && !set_has(dst, seed) {
+        stack[0u64] = seed
+        sp = 1u64
+    }
+    let matched: bool = false
+    while sp > 0u64 {
+        sp -= 1u64
+        let st: u16 = stack[sp]
+        if st.to_u64() >= n || set_has(dst, st) { continue }
+        set_add(mut dst, st)
+        let ins: RegexInst = insts[st.to_u64()]
+        if ins.op == OP_MATCH {
+            matched = true
+        } else if ins.op == OP_JMP {
+            if ins.out1.to_u64() < n && !set_has(dst, ins.out1) && sp < 256u64 {
+                stack[sp] = ins.out1; sp += 1u64
+            }
+        } else if ins.op == OP_SPLIT {
+            if ins.out2.to_u64() < n && !set_has(dst, ins.out2) && sp < 256u64 {
+                stack[sp] = ins.out2; sp += 1u64
+            }
+            if ins.out1.to_u64() < n && !set_has(dst, ins.out1) && sp < 256u64 {
+                stack[sp] = ins.out1; sp += 1u64
+            }
+        } else if ins.op == OP_BOL {
+            if at_bol && ins.out1.to_u64() < n && !set_has(dst, ins.out1) && sp < 256u64 {
+                stack[sp] = ins.out1; sp += 1u64
+            }
+        } else if ins.op == OP_EOL {
+            if at_eol && ins.out1.to_u64() < n && !set_has(dst, ins.out1) && sp < 256u64 {
+                stack[sp] = ins.out1; sp += 1u64
+            }
+        }
+    }
+    matched
+}
+
+/// Runs an unanchored, case-insensitive ASCII `find()` in strict `O(|states| * |text|)`
+/// time with zero heap allocations and zero backtracking.
+@budget(max_heap_allocs: 0)
+pub fn regex_find_compiled(rx: CompiledRegex, text: str) -> bool {
+    let insts: [RegexInst] = rx.insts.view_of()
+    let classes: [ByteClass] = rx.classes.view_of()
+    let n_inst: u64 = insts.len()
+    let tn: u64 = text.len()
+    if n_inst == 0u64 || n_inst > REGEX_MAX_STATES || tn > REGEX_MAX_TEXT_BYTES {
+        return false
+    }
+    let cur: [u64; 4] = [0u64; 4]
+    if add_eps_closure(insts, mut cur, rx.start, true, tn == 0u64) {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < tn {
+        let raw_b: u8 = text.byte(i)
+        let low_b: u8 = ascii_lower(raw_b)
+        let next_eol: bool = (i + 1u64) == tn
+        let nxt: [u64; 4] = [0u64; 4]
+        // Unanchored find: also allow a new match to start at position i + 1.
+        if add_eps_closure(insts, mut nxt, rx.start, false, next_eol) {
+            return true
+        }
+        let s: u64 = 0u64
+        while s < n_inst {
+            if set_has(cur, s.to_u16()) {
+                let ins: RegexInst = insts[s]
+                let step: bool = if ins.op == OP_CHAR {
+                    low_b == ins.arg
+                } else if ins.op == OP_ANY {
+                    raw_b != '\n' && raw_b != '\r'
+                } else if ins.op == OP_CLASS {
+                    ins.arg.to_u64() < classes.len() && bc_has(classes[ins.arg.to_u64()], raw_b)
+                } else {
+                    false
+                }
+                if step && add_eps_closure(insts, mut nxt, ins.out1, false, next_eol) {
+                    return true
+                }
+            }
+            s += 1u64
+        }
+        cur = nxt
+        i += 1u64
+    }
+    false
+}
+
+/// Convenience helper: compiles `pattern` and tests `text` with unanchored `find()`.
+pub fn regex_find(pattern: str, text: str) -> bool {
+    match regex_compile(pattern) {
+        .Some(rx) => regex_find_compiled(rx, text),
+        .None => false,
+    }
+}

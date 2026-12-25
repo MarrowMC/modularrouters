@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "modularrouters:blank_upgrade",
+    "G": "#c:ingots/gold",
+    "Q": "#c:gems/quartz",
+    "R": "#c:storage_blocks/redstone"
+  },
+  "pattern": [
+    "QRQ",
+    " B ",
+    "QGQ"
+  ],
+  "result": {
+    "id": "modularrouters:energy_upgrade"
+  }
+}

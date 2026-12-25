@@ -1,0 +1,12 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:blank_upgrade",
+    "#c:dyes/red",
+    "#c:dyes/green",
+    "#c:dyes/blue"
+  ],
+  "result": {
+    "id": "modularrouters:camouflage_upgrade"
+  }
+}

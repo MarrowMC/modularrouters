@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "D": "#c:gems/diamond",
+    "G": "#c:glass_blocks",
+    "I": "#c:ingots/iron",
+    "M": "modularrouters:blank_module"
+  },
+  "pattern": [
+    "IGI",
+    "MDM",
+    "IGI"
+  ],
+  "result": {
+    "id": "modularrouters:bulk_item_filter"
+  }
+}

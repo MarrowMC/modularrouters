@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:comparator",
+    "M": "modularrouters:augment_core",
+    "Q": "#c:gems/quartz"
+  },
+  "pattern": [
+    " Q ",
+    "CMC",
+    " Q "
+  ],
+  "result": {
+    "id": "modularrouters:regulator_augment"
+  }
+}

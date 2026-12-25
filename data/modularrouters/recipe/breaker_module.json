@@ -1,0 +1,15 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "modularrouters:breaker_module",
+  "category": "misc",
+  "pattern": [
+    "BP"
+  ],
+  "key": {
+    "B": "modularrouters:blank_module",
+    "P": "#minecraft:pickaxes"
+  },
+  "result": {
+    "id": "modularrouters:breaker_module"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "modularrouters:blank_upgrade",
+    "G": "#c:gunpowders",
+    "I": "#c:ingots/gold",
+    "N": "#c:nuggets/gold",
+    "R": "#c:dusts/redstone",
+    "Z": "#c:rods/blaze"
+  },
+  "pattern": [
+    "RIR",
+    "NBN",
+    "GZG"
+  ],
+  "result": {
+    "count": 3,
+    "id": "modularrouters:speed_upgrade"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:blank_module",
+    "minecraft:bow",
+    "#minecraft:arrows"
+  ],
+  "result": {
+    "id": "modularrouters:sender_module_1"
+  }
+}

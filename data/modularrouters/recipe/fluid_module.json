@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:cauldron",
+    "G": "#c:glass_blocks",
+    "M": "modularrouters:blank_module"
+  },
+  "pattern": [
+    " C ",
+    "GMG"
+  ],
+  "result": {
+    "id": "modularrouters:fluid_module"
+  }
+}

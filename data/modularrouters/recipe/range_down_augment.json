@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "M": "modularrouters:augment_core",
+    "Q": "#c:gems/quartz",
+    "S": "#c:rods/wooden"
+  },
+  "pattern": [
+    " S ",
+    "QMQ",
+    " Q "
+  ],
+  "result": {
+    "count": 4,
+    "id": "modularrouters:range_down_augment"
+  }
+}

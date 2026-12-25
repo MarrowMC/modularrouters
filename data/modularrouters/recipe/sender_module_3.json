@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:sender_module_2",
+    "minecraft:end_stone",
+    "minecraft:ender_chest"
+  ],
+  "result": {
+    "id": "modularrouters:sender_module_3"
+  }
+}

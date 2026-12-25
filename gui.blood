@@ -1,0 +1,1613 @@
+namespace modularrouters
+
+// 100% clean-room native Minecraft pixel-art UI (`kit_vanilla` + `marrow.Ui`,
+// 0px radius, integer-pixel snapped, classic #C6C6C6 light stone with optional
+// subtle module-color tint, recessed inset wells, crisp Mojangles text):
+// 1. `SCREEN_ROUTER`            - Modular Router (buffer, 9 modules, 5 upgrades, RS, Eco, energy wing)
+// 2. `SCREEN_MODULE`            - All 22 modules (3x3 filter, 4 augments, flags, dir pad, per-module controls)
+// 3. `SCREEN_BULK_FILTER`       - 6x9 = 54 ghost slots + Clear / Merge / Load
+// 4. `SCREEN_MOD_FILTER`        - Sample slot + 6-row recessed mod list
+// 5. `SCREEN_TAG_FILTER`        - Sample slot + available tags well + active 6-row tag list
+// 6. `SCREEN_REGEX_FILTER`      - Live-validated regex input + 6-row recessed list
+// 7. `SCREEN_INSPECTION_FILTER` - Subject / Op / Target + Match Any/All + 6-row list
+// 8. `SCREEN_SYNC_UPGRADE`      - Tuning slider / steppers / Random
+// 9. `SCREEN_CONFIG`            - `OPEN_CONFIG` (Client / Router / Modules / Energy tabs)
+// Plus `build_mr_tooltip_lines` and `camo_dynamic_name` for `HOOK_ITEM_TOOLTIP`.
+
+priv const COL_BACKDROP: u32 = 0x1010_10A0u32
+priv const COL_INK: u32 = 0x4040_40FFu32
+priv const COL_INK_MUTED: u32 = 0x5858_58FFu32
+priv const COL_WHITE: u32 = 0xFFFF_FFFFu32
+priv const COL_YELLOW: u32 = 0xFFFF_55FFu32
+priv const COL_AQUA: u32 = 0x55FF_FFFFu32
+priv const COL_GREEN: u32 = 0x55FF_55FFu32
+priv const COL_RED: u32 = 0xFF55_55FFu32
+priv const COL_GRAY: u32 = 0xAAAA_AAFFu32
+priv const COL_DARK_GRAY: u32 = 0x7777_77FFu32
+priv const COL_GOLD: u32 = 0xFFAA_00FFu32
+priv const COL_LOCK_RING: u32 = 0xD040_40C0u32
+priv const COL_OK_INK: u32 = 0x1E6B_2BFFu32
+priv const COL_ERR_INK: u32 = 0xA820_20FFu32
+priv const COL_ACTIVE_BTN: u32 = 0x3D6E_46FFu32
+priv const COL_ACTIVE_HI: u32 = 0x629E_6DFFu32
+priv const COL_ACTIVE_LO: u32 = 0x2240_28FFu32
+priv const COL_BTN_BG: u32 = 0x7070_70FFu32
+priv const COL_BTN_HOV: u32 = 0x8A8A_A8FFu32
+priv const COL_BTN_HI: u32 = 0xB8B8_B8FFu32
+priv const COL_BTN_LO: u32 = 0x3A3A_3AFFu32
+priv const COL_OUTLINE: u32 = 0x0000_00FFu32
+priv const COL_BADGE_BG: u32 = 0x1010_18B8u32
+priv const COL_ROW_ALT: u32 = 0x0000_0018u32
+priv const COL_ROW_HOV: u32 = 0xFFFF_FF28u32
+
+/// Hovered configurable slot info (for `C` keybind and middle-click).
+@derive(Copy, Eq)
+pub struct HoverTarget {
+    /// `0` = none, `1` = router module, `2` = router sync upgrade, `3` = module smart filter.
+    pub kind: u8
+    /// Slot index (`0..8`).
+    pub idx: u8
+}
+
+/// Session-only client UI state (never persisted; cleared on `on_world_load` and `on_shutdown`).
+pub struct ClientState {
+    /// Active config (common synced from server; client saved locally).
+    pub cfg: MrConfig
+    /// Draft config while `SCREEN_CONFIG` is open.
+    pub cfg_draft: MrConfig
+    /// Active tab in `SCREEN_CONFIG` (`0=Client, 1=Router, 2=Modules, 3=Energy`).
+    pub cfg_tab: u8
+    /// Scroll offset in `SCREEN_CONFIG`.
+    pub cfg_scroll: f32
+    /// Currently open `SCREEN_*` ID (`0` when closed).
+    pub active_screen: u16
+    /// Latest authoritative server snapshot.
+    pub snap: ScreenSnapshot
+    /// Whether a `text_edit` widget was focused this frame (for two-step `Escape`).
+    pub text_focused: bool
+    /// Hovered configurable slot from the most recent frame (for `C` keybind).
+    pub hover_cfg: HoverTarget
+    /// Client tick counter.
+    pub tick: u64
+    /// Previous frame's mouse button bitmask (for middle-click edge detection).
+    pub prev_mouse_btns: u32
+    /// Editable text buffers for numeric/regex fields.
+    pub txt_reg: str
+    /// Flinger speed text.
+    pub txt_spd: str
+    /// Flinger pitch text.
+    pub txt_pit: str
+    /// Flinger yaw text.
+    pub txt_yaw: str
+    /// Fluid max transfer text.
+    pub txt_fluid_max: str
+    /// Regex filter input text.
+    pub txt_regex: str
+    /// Inspection filter target value text.
+    pub txt_insp_val: str
+    /// Inspection filter pending subject.
+    pub insp_subj: InspectSubject
+    /// Inspection filter pending operator.
+    pub insp_op: InspectOp
+    /// Tag filter candidate-list scroll offset.
+    pub tag_scroll: f32
+    /// Last synced `session_id` (used to refresh text boxes on screen open).
+    pub last_text_session: u32
+    /// Cached 3D render state (beams + mimics).
+    pub render: RenderState
+    /// Whether a local attack press was already sent this tick.
+    pub last_validate_tick: u64
+    /// Grace ticks after opening a local screen before treating host mismatch as closed.
+    pub open_grace: u8
+}
+
+/// Creates a fresh `ClientState`.
+pub fn ClientState.new() -> ClientState {
+    ClientState {
+        cfg: MrConfig.default(),
+        cfg_draft: MrConfig.default(),
+        cfg_tab: 0u8,
+        cfg_scroll: 0.0f32,
+        active_screen: 0u16,
+        snap: ScreenSnapshot.empty(),
+        text_focused: false,
+        hover_cfg: HoverTarget { kind: 0u8, idx: 0u8 },
+        tick: 0u64,
+        prev_mouse_btns: 0u32,
+        txt_reg: "0",
+        txt_spd: "0.0",
+        txt_pit: "0.0",
+        txt_yaw: "0.0",
+        txt_fluid_max: "1000",
+        txt_regex: "",
+        txt_insp_val: "50",
+        insp_subj: .Durability,
+        insp_op: .Gt,
+        tag_scroll: 0.0f32,
+        last_text_session: 0u32,
+        render: RenderState.new(),
+        last_validate_tick: 0u64,
+        open_grace: 0u8,
+    }
+}
+
+/// Clears all transient UI and render state (guarantees zero ghost screens across reloads).
+pub fn ClientState.reset_session(mut cs: ClientState) {
+    cs.active_screen = 0u16
+    cs.snap = ScreenSnapshot.empty()
+    cs.text_focused = false
+    cs.hover_cfg = HoverTarget { kind: 0u8, idx: 0u8 }
+    cs.prev_mouse_btns = 0u32
+    cs.txt_regex = ""
+    cs.tag_scroll = 0.0f32
+    cs.cfg_scroll = 0.0f32
+    cs.last_text_session = 0u32
+    cs.open_grace = 0u8
+    cs.render.reset()
+}
+
+/// Formats an `f32` to 1 decimal place (e.g. `1.5`, `-12.0`).
+pub fn fmt_f32_1(v: f32) -> str {
+    let neg: bool = v < 0.0f32
+    let av: f32 = if neg { -v } else { v }
+    let tenths: i32 = (av * 10.0f32 + 0.5f32).to_i32()
+    let w: i32 = tenths / 10i32
+    let f: i32 = tenths % 10i32
+    if neg && tenths > 0i32 { "-${w}.${f}" } else { "${w}.${f}" }
+}
+
+/// Formats an `i64` with comma separators (e.g. `50,000`).
+pub fn fmt_commas(v: i64) -> str {
+    if v < 0i64 { return "-${fmt_commas(-v)}" }
+    let s: str = "${v}"
+    let n: u64 = s.len()
+    if n <= 3u64 { return s }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + n / 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 && ((n - i) % 3u64) == 0u64 { b.push_byte(',') }
+        b.push_byte(s.byte(i))
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s }
+}
+
+/// Syncs editable text fields from a newly opened `ScreenSnapshot`.
+pub fn ClientState.sync_text_fields(mut cs: ClientState) {
+    let p: ModuleParams = cs.snap.mod_data.params
+    cs.txt_reg = "${p.regulator}"
+    cs.txt_spd = fmt_f32_1(p.flinger_speed)
+    cs.txt_pit = fmt_f32_1(p.flinger_pitch)
+    cs.txt_yaw = fmt_f32_1(p.flinger_yaw)
+    let fm: i32 = if p.fluid_max_xfer <= 0i32 { 1000i32 } else { p.fluid_max_xfer }
+    cs.txt_fluid_max = "${fm}"
+    cs.txt_regex = ""
+    cs.tag_scroll = 0.0f32
+    cs.last_text_session = cs.snap.session_id
+}
+
+/// Returns the host `MarrowScreen` ID backing `active_screen`.
+/// All nested Router/Module/Filter/Sync screens share `SCREEN_ROUTER` so `C` and `Back`
+/// transitions happen in-place with zero flicker, zero cursor jump, and zero close race.
+@budget(max_heap_allocs: 0)
+pub fn host_screen_id_for(active_screen: u16) -> u16 {
+    if active_screen == SCREEN_CONFIG { SCREEN_CONFIG } else { SCREEN_ROUTER }
+}
+
+/// Applies an incoming `ScreenSnapshot` and opens the local `MarrowScreen` when needed.
+pub fn client_apply_snapshot(mut cs: ClientState, move snap: ScreenSnapshot) needs { marrow.Ui } {
+    let want: u16 = snap.screen_id
+    let host_id: u16 = host_screen_id_for(want)
+    // Never let an in-flight refresh packet (is_open == false) re-open a screen the player just closed!
+    if !snap.is_open && (cs.active_screen == 0u16 || snap.session_id != cs.snap.session_id) {
+        return
+    }
+    let is_open: bool = snap.is_open
+    let new_sess: bool = snap.session_id != cs.last_text_session
+    cs.snap = snap
+    if is_open {
+        let already: bool = marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == host_id.to_u32()
+        if !already {
+            let _ = marrow.Ui.open_local_screen(host_id)
+            cs.open_grace = 6u8
+        }
+        cs.active_screen = want
+        cs.text_focused = false
+        cs.hover_cfg = HoverTarget { kind: 0u8, idx: 0u8 }
+        marrow.Ui.set_focus(0u64)
+    }
+    if new_sess || (!cs.text_focused && is_open) {
+        cs.sync_text_fields()
+    }
+}
+
+/// Opens the local `SCREEN_CONFIG` (from `OPEN_CONFIG`).
+pub fn client_open_config(mut cs: ClientState) needs { marrow.Ui } {
+    cs.cfg_draft = cs.cfg.clone_cfg()
+    cs.cfg_tab = 0u8
+    cs.cfg_scroll = 0.0f32
+    cs.text_focused = false
+    if marrow.Ui.open_local_screen_ex(SCREEN_CONFIG, marrow.SCREEN_FLAG_ALLOW_OVER_MENU) {
+        cs.active_screen = SCREEN_CONFIG
+        cs.open_grace = 6u8
+    }
+}
+
+/// Closes the currently open Modular Routers screen and notifies the server (for carried-stack refund).
+pub fn client_close_screen(mut cs: ClientState, notify_server: bool) needs { marrow.Ui, marrow.Net } {
+    if cs.active_screen == 0u16 { return }
+    let was_cfg: bool = cs.active_screen == SCREEN_CONFIG
+    let sid: u32 = cs.snap.session_id
+    cs.active_screen = 0u16
+    cs.text_focused = false
+    cs.hover_cfg = HoverTarget { kind: 0u8, idx: 0u8 }
+    cs.snap.carried = SavedStack.empty()
+    marrow.Ui.set_focus(0u64)
+    let _ = marrow.Ui.close_local_screen()
+    if notify_server && !was_cfg && sid != 0u32 {
+        send_c2s(.CloseGui { session_id: sid })
+    }
+}
+
+/// Sends a `C2sPacket` to the server.
+pub fn send_c2s(pkt: C2sPacket) needs { marrow.Net } {
+    let raw: Vec<u8> = encode_c2s(pkt)
+    if raw.len() <= NET_BUF_BYTES {
+        let _ = marrow.Net.send_server(net_ch_c2s(), raw.view_of())
+    }
+}
+
+/// Localizes `key` via `marrow.Assets.localize`, returning `fallback` if missing.
+pub fn loc_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n: u32 = marrow.Assets.localize(id_hash_str(key), mut buf)
+    if n == 0u32 || n.to_u64() > 512u64 { return fallback.clone() }
+    let s: str = try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => return fallback.clone() }
+    if s.is_empty() || s == key { fallback.clone() } else { s }
+}
+
+/// Returns a human-readable display name for `item_hash` / `meta_id`.
+pub fn item_display_name(ids: IdCache, item_hash: u64, meta_id: u32) -> str needs { marrow.WorldRead, marrow.Assets } {
+    if item_hash == 0u64 { return "" }
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u32 = marrow.WorldRead.item_text_for(item_hash, meta_id, marrow.ITEM_TEXT_DISPLAY_NAME, 0u32, mut buf)
+    if n > 0u32 && n.to_u64() <= 128u64 {
+        let s: str = try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+        if !s.is_empty() { return s }
+    }
+    let known: str = known_mr_item_id(ids, item_hash)
+    if !known.is_empty() {
+        let p: str = id_path(known)
+        let k: str = if item_hash == ids.router { "block.modularrouters.${p}" } else { "item.modularrouters.${p}" }
+        return loc_or(k, pretty_path(p))
+    }
+    "Item"
+}
+
+/// Blends classic `#C6C6C6` light-stone theme gently with `tint_rgb` (74% stone, 26% tint).
+priv fn tinted_light_theme(tint_rgb: u32, enabled: bool) -> kit_vanilla.VanillaTheme {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    if !enabled { return th }
+    let tr: u32 = (tint_rgb >> 16u32) & 0xFFu32
+    let tg: u32 = (tint_rgb >> 8u32) & 0xFFu32
+    let tb: u32 = tint_rgb & 0xFFu32
+    let r: u32 = (0xC6u32 * 74u32 + tr * 26u32) / 100u32
+    let g: u32 = (0xC6u32 * 74u32 + tg * 26u32) / 100u32
+    let b: u32 = (0xC6u32 * 74u32 + tb * 26u32) / 100u32
+    th.tokens.surface_bg = (r << 24u32) | (g << 16u32) | (b << 8u32) | 0xFFu32
+    let hr: u32 = (0xFFu32 * 80u32 + tr * 20u32) / 100u32
+    let hg: u32 = (0xFFu32 * 80u32 + tg * 20u32) / 100u32
+    let hb: u32 = (0xFFu32 * 80u32 + tb * 20u32) / 100u32
+    th.tokens.bevel_light = (hr << 24u32) | (hg << 16u32) | (hb << 8u32) | 0xFFu32
+    let dr: u32 = (0x55u32 * 78u32 + (tr / 2u32) * 22u32) / 100u32
+    let dg: u32 = (0x55u32 * 78u32 + (tg / 2u32) * 22u32) / 100u32
+    let db: u32 = (0x55u32 * 78u32 + (tb / 2u32) * 22u32) / 100u32
+    th.tokens.bevel_dark = (dr << 24u32) | (dg << 16u32) | (db << 8u32) | 0xFFu32
+    th
+}
+
+priv fn fill_rect(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    if sr.w <= 0.0f32 || sr.h <= 0.0f32 || (rgba & 0xFFu32) == 0u32 { return }
+    marrow.Ui.surface(sr, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT,
+        rgba0: rgba,
+        rgba1: rgba,
+        radius_px: 0u8,
+        border_half_px: 0u8,
+        uv: (0u16, 0u16, 0u16, 0u16),
+        aux: (0u8, 0u8, 0u8, 0u8),
+        flags: 0u8,
+    })
+}
+
+priv fn frame_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    fill_rect(marrow.rect(sr.x, sr.y, sr.w, 1.0f32), rgba)
+    fill_rect(marrow.rect(sr.x, sr.y + sr.h - 1.0f32, sr.w, 1.0f32), rgba)
+    fill_rect(marrow.rect(sr.x, sr.y, 1.0f32, sr.h), rgba)
+    fill_rect(marrow.rect(sr.x + sr.w - 1.0f32, sr.y, 1.0f32, sr.h), rgba)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_in(mx: f32, my: f32, r: marrow.Rect) -> bool {
+    mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
+}
+
+/// Truncates `s` to fit inside `max_w` logical pixels (appending `..` when clipped).
+priv fn fit_text(s: str, max_w: f32) -> str needs { marrow.Ui } {
+    if marrow.Ui.measure_text(s, 0u8, 1.0f32, 0u8) <= max_w { return s.clone() }
+    let n: u64 = s.len()
+    while n > 1u64 {
+        n = s.floor_char_boundary(n - 1u64)
+        let cand: str = "${s[0u64..n]}.."
+        if marrow.Ui.measure_text(cand, 0u8, 1.0f32, 0u8) <= max_w { return cand }
+    }
+    ".."
+}
+
+/// Crisp beveled Minecraft mini-button (supports active green state, LMB & RMB, and hover tooltip).
+/// Returns `(left_clicked, right_clicked, hovered)`.
+priv fn mini_btn(id: str, label: str, active: bool, enabled: bool, r: marrow.Rect) -> (bool, bool, bool) needs { marrow.Ui } {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    let inter: marrow.Interaction = marrow.Ui.sense_ex(id, .Button, label, 0.0f32, active, enabled, sr)
+    let hov: bool = enabled && inter.hovered
+    let bg: u32 = if !enabled { 0x5555_55FFu32 } else if active { COL_ACTIVE_BTN } else if hov { COL_BTN_HOV } else { COL_BTN_BG }
+    let hi: u32 = if !enabled { 0x6666_66FFu32 } else if active { COL_ACTIVE_HI } else { COL_BTN_HI }
+    let lo: u32 = if !enabled { 0x3333_33FFu32 } else if active { COL_ACTIVE_LO } else { COL_BTN_LO }
+    let outer: u32 = if hov { COL_WHITE } else { COL_OUTLINE }
+    fill_rect(sr, bg)
+    fill_rect(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, 1.0f32), if inter.held { lo } else { hi })
+    fill_rect(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, 1.0f32, sr.h - 2.0f32), if inter.held { lo } else { hi })
+    fill_rect(marrow.rect(sr.x + 1.0f32, sr.y + sr.h - 2.0f32, sr.w - 2.0f32, 1.0f32), if inter.held { hi } else { lo })
+    fill_rect(marrow.rect(sr.x + sr.w - 2.0f32, sr.y + 1.0f32, 1.0f32, sr.h - 2.0f32), if inter.held { hi } else { lo })
+    frame_1px(sr, outer)
+    let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, 0u8)
+    let tx: f32 = kit_vanilla.snap_px(sr.x + (sr.w - tw) * 0.5f32)
+    let ty: f32 = kit_vanilla.snap_px(sr.y + (sr.h - 8.0f32) * 0.5f32)
+    let ink: u32 = if !enabled { 0x9999_99FFu32 } else if hov { 0xFFFF_A0FFu32 } else { COL_WHITE }
+    kit_vanilla.mc_label_styled_sdk("${id}.l", label, tx, ty, 1.0f32, ink, true)
+    (enabled && inter.clicked, enabled && inter.right_clicked, inter.hovered)
+}
+
+priv fn make_item_view(mut rc: RegistryCache, ids: IdCache, mut s: SavedStack) -> marrow.ItemView needs { marrow.Ui, marrow.WorldRead, marrow.Data } {
+    if s.is_empty() { return marrow.item_view_empty() }
+    let mid: u32 = saved_client_meta(mut s)
+    let id: str = rc.item_id(ids, s.item_hash)
+    let dmg: u32 = 0u32
+    let max_dmg: u32 = 0u32
+    let glint: bool = false
+    if mid != 0u32 && mid != marrow.META_ID_INVALID {
+        if marrow.WorldRead.item_details_for(s.item_hash, mid) is .Some(det) {
+            dmg = det.damage
+            max_dmg = det.max_damage
+            glint = (det.flags & marrow.ITEM_FLAG_GLINT) != 0u32 || det.enchant_count > 0u32
+        }
+    }
+    let cnt: u32 = clamp_i32(s.count, 1i32, 99i32).to_u32()
+    let sh: marrow.StackHandle = make_stack_handle(s.item_hash, cnt.to_i64(), mid)
+    marrow.ItemView {
+        id: move id,
+        nbt_hash: mid.to_u64(),
+        count: cnt,
+        max_damage: max_dmg,
+        damage: dmg,
+        cooldown01: 0.0f32,
+        glint: glint,
+        is_fluid: false,
+        key: marrow.stack_handle_icon_key(sh),
+        count_i64: cnt.to_i64(),
+    }
+}
+
+priv fn send_slot_action(session_id: u32, zone: u8, slot: u8, sa: marrow.SlotAction, mmb_edge: bool) needs { marrow.Net } {
+    if mmb_edge {
+        send_c2s(.SlotClick { session_id: session_id, zone: zone, slot: slot, action: CLICK_MIDDLE, aux: 0u8 })
+        return
+    }
+    match sa {
+        .PickupAll | .PlaceAll => send_c2s(.SlotClick { session_id: session_id, zone: zone, slot: slot, action: CLICK_LEFT, aux: 0u8 }),
+        .PickupHalf | .PlaceOne => send_c2s(.SlotClick { session_id: session_id, zone: zone, slot: slot, action: CLICK_RIGHT, aux: 0u8 }),
+        .QuickMove => send_c2s(.SlotClick { session_id: session_id, zone: zone, slot: slot, action: CLICK_SHIFT, aux: 0u8 }),
+        .Clone => send_c2s(.SlotClick { session_id: session_id, zone: zone, slot: slot, action: CLICK_MIDDLE, aux: 0u8 }),
+        .HotbarSwap { bar_slot } => send_c2s(.SlotClick { session_id: session_id, zone: zone, slot: slot, action: CLICK_HOTBAR, aux: bar_slot }),
+        .Drop { full_stack } => send_c2s(.SlotClick { session_id: session_id, zone: zone, slot: slot, action: CLICK_DROP, aux: if full_stack { 1u8 } else { 0u8 } }),
+        .PickupAllMatching => send_c2s(.SlotClick { session_id: session_id, zone: zone, slot: slot, action: CLICK_GATHER, aux: 0u8 }),
+        _ => {},
+    }
+}
+
+/// Deferred tooltip state rendered once at the end of `render_gui` on `UiLayer.Tooltip`.
+priv struct TipBox {
+    priv title: str
+    priv lines: Vec<str>
+}
+
+priv fn tip_empty() -> TipBox { TipBox { title: "", lines: Vec.new<str>() } }
+
+priv fn tip_set(mut tb: TipBox, title: str, line1: str) {
+    tb.title = title.clone()
+    tb.lines.clear()
+    if !line1.is_empty() { tb.lines.push(line1.clone()) }
+}
+
+priv fn tip_set_item(
+    mut tb: TipBox,
+    ids: IdCache,
+    cfg: MrConfig,
+    mut s: SavedStack,
+    shift_down: bool,
+    extra_hint: str,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Assets } {
+    if s.is_empty() { return }
+    let mid: u32 = saved_client_meta(mut s)
+    let nm: str = if ids.upgrade_of(s.item_hash) == .Some(.Camouflage) {
+        let ud: UpgradeData = read_upgrade_from_mcp1(s.mcp1.view_of())
+        if !ud.camo_state.is_empty() { "Camouflage Upgrade: ${pretty_path(ud.camo_state)}" } else { item_display_name(ids, s.item_hash, mid) }
+    } else {
+        item_display_name(ids, s.item_hash, mid)
+    }
+    tb.title = nm
+    tb.lines.clear()
+    if ids.is_mr_item(s.item_hash) {
+        let ls: Vec<(str, u32)> = build_mr_tooltip_lines(ids, cfg, s.item_hash, s.mcp1.view_of(), shift_down, false)
+        let i: u64 = 0u64
+        while i < ls.len() && i < 16u64 {
+            tb.lines.push(ls[i].0.clone())
+            i += 1u64
+        }
+    } else if mid != 0u32 && mid != marrow.META_ID_INVALID {
+        if marrow.WorldRead.item_details_for(s.item_hash, mid) is .Some(det) {
+            if det.max_damage > 0u32 {
+                let rem: u32 = if det.damage >= det.max_damage { 0u32 } else { det.max_damage - det.damage }
+                tb.lines.push("Durability: ${rem} / ${det.max_damage}")
+            }
+            if det.enchant_count > 0u32 {
+                tb.lines.push("Enchantments: ${det.enchant_count}")
+            }
+        }
+    }
+    if !extra_hint.is_empty() { tb.lines.push(extra_hint.clone()) }
+}
+
+priv fn draw_player_inv(
+    th: kit_vanilla.VanillaTheme,
+    mut cs: ClientState,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    x0: f32,
+    y0: f32,
+    mx: f32,
+    my: f32,
+    mmb: bool,
+    shift: bool,
+    mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Net } {
+    let locked: Option<u16> = cs.snap.loc.locked_player_slot()
+    let sid: u32 = cs.snap.session_id
+    // Main 3x9 (slots 9..35).
+    let row: u64 = 0u64
+    while row < 3u64 {
+        let col: u64 = 0u64
+        while col < 9u64 {
+            let idx: u64 = 9u64 + row * 9u64 + col
+            let sr: marrow.Rect = marrow.rect(x0 + col.to_f32() * 18.0f32, y0 + row.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+            let is_lk: bool = locked == .Some(idx.to_u16())
+            let iv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.player_inv[idx])
+            let fl: u8 = marrow.SLOT_FLAG_PLAYER_INV | (if is_lk { marrow.SLOT_FLAG_READ_ONLY } else { 0u8 })
+            let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.pi.${idx}", iv, fl, sr)
+            if is_lk { frame_1px(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, 16.0f32, 16.0f32), COL_LOCK_RING) }
+            let hov: bool = pt_in(mx, my, sr)
+            if !is_lk { send_slot_action(sid, ZONE_PLAYER, idx.to_u8(), sa, hov && mmb) }
+            if hov && cs.snap.carried.is_empty() && !cs.snap.player_inv[idx].is_empty() {
+                tip_set_item(mut tip, ids, cs.cfg, mut cs.snap.player_inv[idx], shift, if is_lk { "Currently open (locked)" } else { "" })
+            }
+            col += 1u64
+        }
+        row += 1u64
+    }
+    // Hotbar (slots 0..8).
+    let hy: f32 = y0 + 58.0f32
+    let col: u64 = 0u64
+    while col < 9u64 {
+        let sr: marrow.Rect = marrow.rect(x0 + col.to_f32() * 18.0f32, hy, 18.0f32, 18.0f32)
+        let is_lk: bool = locked == .Some(col.to_u16())
+        let iv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.player_inv[col])
+        let fl: u8 = marrow.SLOT_FLAG_PLAYER_INV | (if is_lk { marrow.SLOT_FLAG_READ_ONLY } else { 0u8 })
+        let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.pi.${col}", iv, fl, sr)
+        if is_lk { frame_1px(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, 16.0f32, 16.0f32), COL_LOCK_RING) }
+        let hov: bool = pt_in(mx, my, sr)
+        if !is_lk { send_slot_action(sid, ZONE_PLAYER, col.to_u8(), sa, hov && mmb) }
+        if hov && cs.snap.carried.is_empty() && !cs.snap.player_inv[col].is_empty() {
+            tip_set_item(mut tip, ids, cs.cfg, mut cs.snap.player_inv[col], shift, if is_lk { "Currently open (locked)" } else { "" })
+        }
+        col += 1u64
+    }
+}
+
+priv fn rs_short(m: RedstoneMode) -> str {
+    match m { .Always => "ALW", .Low => "LOW", .High => "HIGH", .Never => "OFF", .Pulse => "PLS" }
+}
+
+priv fn rs_desc(m: RedstoneMode) -> str {
+    match m {
+        .Always => "Redstone: Always",
+        .Low => "Redstone: Low (unpowered)",
+        .High => "Redstone: High (powered)",
+        .Never => "Redstone: Never",
+        .Pulse => "Redstone: Pulse (rising edge)",
+    }
+}
+
+priv fn draw_back_btn(cs: ClientState, px: f32, py: f32, mut tip: TipBox) -> f32 needs { marrow.Ui, marrow.Net } {
+    if !cs.snap.loc.has_parent() { return 0.0f32 }
+    let (lc, _, hov): (bool, bool, bool) = mini_btn("mr.back", "<", false, true, marrow.rect(px + 6.0f32, py + 5.0f32, 14.0f32, 12.0f32))
+    if lc { send_c2s(.Navigate { session_id: cs.snap.session_id, nav: NAV_BACK, idx: 0u8 }) }
+    if hov { tip_set(mut tip, "Back", "Return to parent screen") }
+    17.0f32
+}
+
+priv fn draw_router_screen(
+    mut cs: ClientState,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    vw: f32, vh: f32, mx: f32, my: f32, mmb: bool, shift: bool,
+    mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let w: f32 = 176.0f32
+    let h: f32 = 184.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - h) * 0.5f32)
+    let sid: u32 = cs.snap.session_id
+
+    let title: str = loc_or("block.modularrouters.modular_router", "Modular Router")
+    kit_vanilla.container_panel_sdk(th, "mr.r.panel", title, marrow.rect(px, py, w, h))
+
+    // Compact tick-rate / items-per-op readout.
+    let stat: str = "${cs.snap.router_tick_rate}t · ${cs.snap.router_ipt}x"
+    let sw: f32 = marrow.Ui.measure_text(stat, 0u8, 1.0f32, 0u8)
+    kit_vanilla.mc_label_styled_sdk("mr.r.stat", stat, px + w - 8.0f32 - sw, py + 6.0f32, 1.0f32, COL_INK_MUTED, false)
+
+    // Buffer slot.
+    kit_vanilla.mc_label_styled_sdk("mr.r.bl", "Buf", px + 7.0f32, py + 20.0f32, 1.0f32, COL_INK, false)
+    let br: marrow.Rect = marrow.rect(px + 7.0f32, py + 30.0f32, 18.0f32, 18.0f32)
+    let biv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.buffer)
+    let bsa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.r.buf", biv, 0u8, br)
+    let bhov: bool = pt_in(mx, my, br)
+    send_slot_action(sid, ZONE_BUFFER, 0u8, bsa, bhov && mmb)
+    if bhov && cs.snap.carried.is_empty() && !cs.snap.buffer.is_empty() {
+        tip_set_item(mut tip, ids, cs.cfg, mut cs.snap.buffer, shift, "")
+    }
+
+    // 5 Upgrade slots.
+    kit_vanilla.mc_label_styled_sdk("mr.r.ul", "Upgrades", px + 35.0f32, py + 20.0f32, 1.0f32, COL_INK, false)
+    let ui: u64 = 0u64
+    while ui < N_UPGRADE_SLOTS {
+        let ur: marrow.Rect = marrow.rect(px + 35.0f32 + ui.to_f32() * 18.0f32, py + 30.0f32, 18.0f32, 18.0f32)
+        let uiv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.upgrades[ui])
+        let usa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.r.u.${ui}", uiv, 0u8, ur)
+        let uhov: bool = pt_in(mx, my, ur)
+        let is_sync: bool = ids.upgrade_of(cs.snap.upgrades[ui].item_hash) == .Some(.Sync)
+        if uhov && is_sync { cs.hover_cfg = HoverTarget { kind: 2u8, idx: ui.to_u8() } }
+        send_slot_action(sid, ZONE_UPGRADES, ui.to_u8(), usa, uhov && mmb)
+        if uhov && cs.snap.carried.is_empty() && !cs.snap.upgrades[ui].is_empty() {
+            tip_set_item(mut tip, ids, cs.cfg, mut cs.snap.upgrades[ui], shift, if is_sync { "Press C or MMB to tune" } else { "" })
+        }
+        ui += 1u64
+    }
+
+    // Redstone & Eco buttons.
+    let (rsl, rsr, rsh): (bool, bool, bool) = mini_btn("mr.r.rs", rs_short(cs.snap.router_rs), cs.snap.router_rs != .Always, true, marrow.rect(px + 130.0f32, py + 20.0f32, 39.0f32, 13.0f32))
+    if rsl || rsr {
+        let next_rs: RedstoneMode = rs_mode_cycle(cs.snap.router_rs, rsl)
+        send_c2s(.RouterSettings { session_id: sid, redstone: next_rs, eco_mode: cs.snap.router_eco, energy_dir: cs.snap.router_energy_dir })
+    }
+    if rsh { tip_set(mut tip, rs_desc(cs.snap.router_rs), "Click to cycle (RMB reverse)") }
+
+    let (ecl, _, ech): (bool, bool, bool) = mini_btn("mr.r.eco", if cs.snap.router_eco { "ECO+" } else { "ECO" }, cs.snap.router_eco, true, marrow.rect(px + 130.0f32, py + 35.0f32, 39.0f32, 13.0f32))
+    if ecl {
+        send_c2s(.RouterSettings { session_id: sid, redstone: cs.snap.router_rs, eco_mode: !cs.snap.router_eco, energy_dir: cs.snap.router_energy_dir })
+    }
+    if ech { tip_set(mut tip, if cs.snap.router_eco { "Eco Mode: ON" } else { "Eco Mode: OFF" }, "Slows to ${cs.cfg.low_power_tick_rate}t after ${cs.cfg.eco_timeout}t idle") }
+
+    // 9 Module slots.
+    kit_vanilla.mc_label_styled_sdk("mr.r.ml", "Modules", px + 7.0f32, py + 55.0f32, 1.0f32, COL_INK, false)
+    let hint: str = "C: Configure"
+    let hw: f32 = marrow.Ui.measure_text(hint, 0u8, 1.0f32, 0u8)
+    kit_vanilla.mc_label_styled_sdk("mr.r.mh", hint, px + w - 8.0f32 - hw, py + 55.0f32, 1.0f32, COL_INK_MUTED, false)
+    let mi: u64 = 0u64
+    while mi < N_MODULE_SLOTS {
+        let mr: marrow.Rect = marrow.rect(px + 7.0f32 + mi.to_f32() * 18.0f32, py + 66.0f32, 18.0f32, 18.0f32)
+        let miv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.modules[mi])
+        let msa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.r.m.${mi}", miv, 0u8, mr)
+        let mhov: bool = pt_in(mx, my, mr)
+        if !cs.snap.modules[mi].is_empty() {
+            if ids.module_of(cs.snap.modules[mi].item_hash) is .Some(mk) {
+                if mhov { cs.hover_cfg = HoverTarget { kind: 1u8, idx: mi.to_u8() } }
+                if module_is_directional(mk) {
+                    let md: ModuleData = read_module_from_mcp1(cs.snap.modules[mi].mcp1.view_of())
+                    if md.params.facing != .None {
+                        let bd: str = rel_dir_short(md.params.facing)
+                        fill_rect(marrow.rect(mr.x + 1.0f32, mr.y + 1.0f32, 7.0f32, 8.0f32), COL_BADGE_BG)
+                        kit_vanilla.mc_label_styled_sdk("mr.r.mb.${mi}", bd, mr.x + 2.0f32, mr.y + 1.0f32, 1.0f32, COL_YELLOW, false)
+                    }
+                }
+            }
+        }
+        send_slot_action(sid, ZONE_MODULES, mi.to_u8(), msa, mhov && mmb)
+        if mhov && cs.snap.carried.is_empty() && !cs.snap.modules[mi].is_empty() {
+            tip_set_item(mut tip, ids, cs.cfg, mut cs.snap.modules[mi], shift, "Press C or MMB to configure")
+        }
+        mi += 1u64
+    }
+
+    // Optional fused right-side Energy wing (when Energy Upgrades are installed).
+    if cs.snap.router_energy_cap > 0i64 {
+        let wr: marrow.Rect = marrow.rect(px + w - 2.0f32, py + 16.0f32, 26.0f32, 110.0f32)
+        kit_vanilla.container_panel_sdk(th, "mr.r.ew", "", wr)
+        let er: marrow.Rect = marrow.rect(wr.x + 6.0f32, wr.y + 8.0f32, 14.0f32, 74.0f32)
+        kit_vanilla.mc_energy_bar_sdk(th, "mr.r.eb", cs.snap.router_energy, cs.snap.router_energy_cap, er)
+        if pt_in(mx, my, er) {
+            tip_set(mut tip, "${fmt_commas(cs.snap.router_energy)} / ${fmt_commas(cs.snap.router_energy_cap)} FE", "Rate: ${fmt_commas(cs.snap.router_energy_xfer)} FE/t")
+        }
+        let ed_lbl: str = match cs.snap.router_energy_dir { .FromRouter => ">", .ToRouter => "<", .None => "-" }
+        let (edl, _, edh): (bool, bool, bool) = mini_btn("mr.r.ed", ed_lbl, cs.snap.router_energy_dir != .None, true, marrow.rect(wr.x + 6.0f32, wr.y + 86.0f32, 14.0f32, 16.0f32))
+        if edl {
+            let next_ed: EnergyDir = match cs.snap.router_energy_dir { .FromRouter => .ToRouter, .ToRouter => .None, .None => .FromRouter }
+            send_c2s(.RouterSettings { session_id: sid, redstone: cs.snap.router_rs, eco_mode: cs.snap.router_eco, energy_dir: next_ed })
+        }
+        if edh {
+            let desc: str = match cs.snap.router_energy_dir {
+                .FromRouter => "Charge item in buffer",
+                .ToRouter => "Drain item in buffer",
+                .None => "No buffer energy transfer",
+            }
+            tip_set(mut tip, "Buffer Energy", desc)
+        }
+    }
+
+    // Player inventory.
+    kit_vanilla.mc_label_styled_sdk("mr.r.il", loc_or("container.inventory", "Inventory"), px + 7.0f32, py + 90.0f32, 1.0f32, COL_INK, false)
+    draw_player_inv(th, mut cs, mut rc, ids, px + 7.0f32, py + 100.0f32, mx, my, mmb, shift, mut tip)
+}
+
+priv fn draw_module_screen(
+    mut cs: ClientState,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    vw: f32, vh: f32, mx: f32, my: f32, mmb: bool, shift: bool,
+    mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Net } {
+    let mk: ModuleKind = cs.snap.mod_kind
+    let th: kit_vanilla.VanillaTheme = tinted_light_theme(module_tint_rgb(mk), cs.cfg.module_gui_tint)
+    let w: f32 = 218.0f32
+    let h: f32 = 204.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - h) * 0.5f32)
+    let sid: u32 = cs.snap.session_id
+
+    kit_vanilla.container_panel_sdk(th, "mr.m.panel", "", marrow.rect(px, py, w, h))
+    if cs.cfg.module_gui_tint {
+        let wash: u32 = (module_tint_rgb(mk) << 8u32) | 0x22u32
+        fill_rect(marrow.rect(px + 3.0f32, py + 3.0f32, w - 6.0f32, h - 6.0f32), wash)
+    }
+    let tx_off: f32 = draw_back_btn(cs, px, py, mut tip)
+    let title: str = loc_or("item.modularrouters.${module_path(mk)}", pretty_path(module_path(mk)))
+    kit_vanilla.mc_label_styled_sdk("mr.m.title", fit_text(title, 140.0f32 - tx_off), px + 8.0f32 + tx_off, py + 7.0f32, 1.0f32, COL_INK, false)
+
+    if module_is_ranged(mk) {
+        let rng: i32 = cs.snap.mod_data.effective_range(ids, cs.cfg, mk)
+        let rt: str = "R:${rng}"
+        let rw: f32 = marrow.Ui.measure_text(rt, 0u8, 1.0f32, 0u8)
+        kit_vanilla.mc_label_styled_sdk("mr.m.rng", rt, px + w - 32.0f32 - rw, py + 7.0f32, 1.0f32, COL_INK_MUTED, false)
+    }
+
+    let p: ModuleParams = cs.snap.mod_data.params
+    let p_changed: bool = false
+
+    // 3x3 Ghost Filter grid (px+7..61, py+22..76).
+    let fi: u64 = 0u64
+    while fi < N_FILTER_SLOTS {
+        let fc: u64 = fi % 3u64
+        let fr: u64 = fi / 3u64
+        let sr: marrow.Rect = marrow.rect(px + 7.0f32 + fc.to_f32() * 18.0f32, py + 22.0f32 + fr.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+        let iv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.mod_data.filter[fi])
+        let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.m.f.${fi}", iv, marrow.SLOT_FLAG_GHOST, sr)
+        let hov: bool = pt_in(mx, my, sr)
+        let is_sf: bool = ids.filter_of(cs.snap.mod_data.filter[fi].item_hash).is_some()
+        if hov && is_sf { cs.hover_cfg = HoverTarget { kind: 3u8, idx: fi.to_u8() } }
+        send_slot_action(sid, ZONE_FILTER, fi.to_u8(), sa, hov && mmb)
+        if hov && cs.snap.carried.is_empty() && !cs.snap.mod_data.filter[fi].is_empty() {
+            tip_set_item(mut tip, ids, cs.cfg, mut cs.snap.mod_data.filter[fi], shift, if is_sf { "Press C or MMB to edit filter" } else { "Ghost filter slot" })
+        }
+        fi += 1u64
+    }
+
+    // 4 Real Augment slots (far right: px+192, py+22..94).
+    kit_vanilla.mc_label_styled_sdk("mr.m.al", "Aug", px + 192.0f32, py + 12.0f32, 1.0f32, COL_INK_MUTED, false)
+    let ai: u64 = 0u64
+    while ai < N_AUGMENT_SLOTS {
+        let sr: marrow.Rect = marrow.rect(px + 192.0f32, py + 22.0f32 + ai.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+        let iv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.mod_data.augments[ai])
+        let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.m.a.${ai}", iv, 0u8, sr)
+        let hov: bool = pt_in(mx, my, sr)
+        send_slot_action(sid, ZONE_AUGMENTS, ai.to_u8(), sa, hov && mmb)
+        if hov && cs.snap.carried.is_empty() && !cs.snap.mod_data.augments[ai].is_empty() {
+            tip_set_item(mut tip, ids, cs.cfg, mut cs.snap.mod_data.augments[ai], shift, "")
+        }
+        ai += 1u64
+    }
+
+    // Middle-left: Relative Direction pad OR Target summary.
+    let dx0: f32 = px + 66.0f32
+    let dy0: f32 = py + 22.0f32
+    if module_is_directional(mk) {
+        let dirs: [(RelativeDir, f32, f32, str); 7] = [
+            (.Up, 1.0f32, 0.0f32, "U"),
+            (.Left, 0.0f32, 1.0f32, "L"),
+            (.Front, 1.0f32, 1.0f32, "F"),
+            (.Right, 2.0f32, 1.0f32, "R"),
+            (.None, 0.0f32, 2.0f32, if module_is_omni(mk) { "*" } else { "-" }),
+            (.Down, 1.0f32, 2.0f32, "D"),
+            (.Back, 2.0f32, 2.0f32, "B"),
+        ]
+        let di: u64 = 0u64
+        while di < 7u64 {
+            let (rd, cx, cy, lbl): (RelativeDir, f32, f32, str) = dirs[di]
+            let dr: marrow.Rect = marrow.rect(dx0 + cx * 18.0f32, dy0 + cy * 18.0f32, 17.0f32, 17.0f32)
+            let (lc, _, hov): (bool, bool, bool) = mini_btn("mr.m.d.${di}", lbl, p.facing == rd, true, dr)
+            if lc { p.facing = rd; p_changed = true }
+            if hov {
+                let nm: str = if rd == .None {
+                    if module_is_omni(mk) { "All sides (Omni)" } else { "None (disabled)" }
+                } else if cs.snap.loc.is_router_backed() {
+                    let abs_d: u8 = rel_dir_to_abs(rd, cs.snap.router_facing)
+                    "${pretty_path(rel_dir_name(rd))} (${pretty_path(dir_name(abs_d))})"
+                } else {
+                    pretty_path(rel_dir_name(rd))
+                }
+                tip_set(mut tip, "Direction: ${nm}", "")
+            }
+            di += 1u64
+        }
+    } else if module_is_targeted(mk) {
+        let wr: marrow.Rect = marrow.rect(dx0, dy0, 56.0f32, 54.0f32)
+        let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "mr.m.tw", wr)
+        let nt: u64 = cs.snap.mod_data.targets.len()
+        let mt: u64 = module_max_targets(mk)
+        kit_vanilla.mc_label_styled_sdk("mr.m.tc", "Tgt ${nt}/${mt}", inner.x + 2.0f32, inner.y + 3.0f32, 1.0f32, COL_WHITE, true)
+        if nt > 0u64 {
+            let t0: DimPos = cs.snap.mod_data.targets[0u64].pos
+            let f0: u8 = cs.snap.mod_data.targets[0u64].face
+            kit_vanilla.mc_label_styled_sdk("mr.m.t0", fit_text("${t0.x},${t0.y},${t0.z}", inner.w - 4.0f32), inner.x + 2.0f32, inner.y + 15.0f32, 1.0f32, COL_AQUA, true)
+            kit_vanilla.mc_label_styled_sdk("mr.m.t1", dir_name(f0), inner.x + 2.0f32, inner.y + 26.0f32, 1.0f32, 0xE6E6_E6FFu32, true)
+        } else {
+            kit_vanilla.mc_label_styled_sdk("mr.m.tn", "Unbound", inner.x + 2.0f32, inner.y + 16.0f32, 1.0f32, 0xE6E6_E6FFu32, true)
+        }
+        if pt_in(mx, my, wr) {
+            tip.title = "Bound Targets (${nt}/${mt})"
+            tip.lines.clear()
+            let ti: u64 = 0u64
+            while ti < nt {
+                let tp: DimPos = cs.snap.mod_data.targets[ti].pos
+                tip.lines.push("(${tp.x}, ${tp.y}, ${tp.z}) ${dir_name(cs.snap.mod_data.targets[ti].face)}")
+                ti += 1u64
+            }
+            tip.lines.push("Sneak-RMB a block to bind")
+        }
+    } else if mk == .Player {
+        let own_lbl: str = if uuid_is_set(cs.snap.mod_data.owner.uuid) { cs.snap.mod_data.owner.name.clone() } else { "Unbound" }
+        kit_vanilla.mc_label_styled_sdk("mr.m.po0", "Owner:", dx0, dy0 + 4.0f32, 1.0f32, COL_INK_MUTED, false)
+        kit_vanilla.mc_label_styled_sdk("mr.m.po1", fit_text(own_lbl, 56.0f32), dx0, dy0 + 15.0f32, 1.0f32, COL_INK, false)
+    }
+
+    // Middle-right (px+125..187, py+22..76): module-specific controls.
+    let cx0: f32 = px + 125.0f32
+    let cw: f32 = 62.0f32
+    match mk {
+        .Extruder2 => {
+            kit_vanilla.mc_label_styled_sdk("mr.m.tl", "Template", cx0 + 6.0f32, py + 100.0f32, 1.0f32, COL_INK_MUTED, false)
+            let ti: u64 = 0u64
+            while ti < N_TEMPLATE_SLOTS {
+                let tc: u64 = ti % 3u64
+                let tr: u64 = ti / 3u64
+                let sr: marrow.Rect = marrow.rect(cx0 + 4.0f32 + tc.to_f32() * 18.0f32, py + 22.0f32 + tr.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+                let iv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.mod_data.template[ti])
+                let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.m.tp.${ti}", iv, marrow.SLOT_FLAG_GHOST, sr)
+                let hov: bool = pt_in(mx, my, sr)
+                send_slot_action(sid, ZONE_TEMPLATE, ti.to_u8(), sa, false)
+                if hov && cs.snap.carried.is_empty() && !cs.snap.mod_data.template[ti].is_empty() {
+                    tip_set_item(mut tip, ids, cs.cfg, mut cs.snap.mod_data.template[ti], shift, "LMB -1, RMB +1, Shift clear")
+                }
+                ti += 1u64
+            }
+        },
+        .Activator => {
+            let al: str = match p.act_action { .ItemOrBlock => "Use Blk", .UseItemOnEntity => "Use Ent", .AttackEntity => "Attack" }
+            let (c1, _, h1): (bool, bool, bool) = mini_btn("mr.m.aa", al, false, true, marrow.rect(cx0, dy0, cw, 16.0f32))
+            if c1 { p.act_action = act_action_from_u8((act_action_to_u8(p.act_action) + 1u8) % 3u8); p_changed = true }
+            if h1 { tip_set(mut tip, "Action: ${al}", "General fake-player pending core") }
+            if p.act_action == .ItemOrBlock {
+                let ll: str = match p.act_look { .Level => "Level", .Above => "Above", .Below => "Below" }
+                let (c2, _, h2): (bool, bool, bool) = mini_btn("mr.m.al2", ll, false, true, marrow.rect(cx0, dy0 + 19.0f32, cw, 16.0f32))
+                if c2 { p.act_look = look_dir_from_u8((look_dir_to_u8(p.act_look) + 1u8) % 3u8); p_changed = true }
+                if h2 { tip_set(mut tip, "Look Direction", ll) }
+            } else {
+                let el: str = match p.act_entity_mode { .Nearest => "Nearest", .Random => "Random", .RoundRobin => "RoundR" }
+                let (c2, _, h2): (bool, bool, bool) = mini_btn("mr.m.ae", el, false, true, marrow.rect(cx0, dy0 + 19.0f32, cw, 16.0f32))
+                if c2 { p.act_entity_mode = ent_mode_from_u8((ent_mode_to_u8(p.act_entity_mode) + 1u8) % 3u8); p_changed = true }
+                if h2 { tip_set(mut tip, "Entity Mode", el) }
+            }
+            let (c3, _, h3): (bool, bool, bool) = mini_btn("mr.m.as", if p.act_sneak { "Sneak:ON" } else { "Sneak" }, p.act_sneak, true, marrow.rect(cx0, dy0 + 38.0f32, cw, 16.0f32))
+            if c3 { p.act_sneak = !p.act_sneak; p_changed = true }
+            if h3 { tip_set(mut tip, "Sneak while acting", "") }
+        },
+        .Breaker => {
+            let bl: str = if p.break_match_block { "By: Block" } else { "By: Drop" }
+            let (c1, _, h1): (bool, bool, bool) = mini_btn("mr.m.bm", bl, p.break_match_block, true, marrow.rect(cx0, dy0 + 4.0f32, cw, 16.0f32))
+            if c1 { p.break_match_block = !p.break_match_block; p_changed = true }
+            if h1 { tip_set(mut tip, "Filter Match Mode", if p.break_match_block { "Match target block" } else { "Match dropped items" }) }
+            let pk: SavedStack = if cs.snap.mod_data.pickaxe.is_empty() { SavedStack.plain(ids.stone_pickaxe, 1i32) } else { cs.snap.mod_data.pickaxe.clone_stack() }
+            let piv: marrow.ItemView = make_item_view(mut rc, ids, mut pk)
+            kit_vanilla.mc_label_styled_sdk("mr.m.pkl", "Pick:", cx0, dy0 + 30.0f32, 1.0f32, COL_INK, false)
+            marrow.Ui.item("mr.m.pki", piv, marrow.rect(cx0 + 30.0f32, dy0 + 26.0f32, 16.0f32, 16.0f32))
+        },
+        .Detector => {
+            kit_vanilla.mc_label_styled_sdk("mr.m.dl", "Sig: ${p.det_level}", cx0 + 2.0f32, dy0 + 2.0f32, 1.0f32, COL_INK, false)
+            let (dm, _, _): (bool, bool, bool) = mini_btn("mr.m.dm", "-", false, p.det_level > 0u8, marrow.rect(cx0, dy0 + 14.0f32, 28.0f32, 16.0f32))
+            let (dp, _, _): (bool, bool, bool) = mini_btn("mr.m.dp", "+", false, p.det_level < 15u8, marrow.rect(cx0 + 34.0f32, dy0 + 14.0f32, 28.0f32, 16.0f32))
+            if dm && p.det_level > 0u8 { p.det_level -= 1u8; p_changed = true }
+            if dp && p.det_level < 15u8 { p.det_level += 1u8; p_changed = true }
+            let (ds, _, dh): (bool, bool, bool) = mini_btn("mr.m.ds", if p.det_strong { "Strong" } else { "Weak" }, p.det_strong, true, marrow.rect(cx0, dy0 + 35.0f32, cw, 16.0f32))
+            if ds { p.det_strong = !p.det_strong; p_changed = true }
+            if dh { tip_set(mut tip, "Signal Type", if p.det_strong { "Strong (direct through blocks)" } else { "Weak" }) }
+        },
+        .Distributor => {
+            let sl: str = match p.dist_strategy { .RoundRobin => "RoundR", .Random => "Random", .NearestFirst => "Nearest", .FurthestFirst => "Furthest" }
+            let (c1, _, h1): (bool, bool, bool) = mini_btn("mr.m.dst", sl, false, true, marrow.rect(cx0, dy0 + 6.0f32, cw, 16.0f32))
+            if c1 { p.dist_strategy = dist_strat_from_u8((dist_strat_to_u8(p.dist_strategy) + 1u8) % 4u8); p_changed = true }
+            if h1 { tip_set(mut tip, "Strategy", pretty_path(dist_strat_name(p.dist_strategy))) }
+            let pull: bool = p.dist_dir == .ToRouter
+            let (c2, _, h2): (bool, bool, bool) = mini_btn("mr.m.dd", if pull { "Pull <-" } else { "Push ->" }, pull, true, marrow.rect(cx0, dy0 + 28.0f32, cw, 16.0f32))
+            if c2 { p.dist_dir = if pull { .FromRouter } else { .ToRouter }; p_changed = true }
+            if h2 { tip_set(mut tip, "Transfer Direction", if pull { "Pull into router" } else { "Push from router" }) }
+        },
+        .EnergyDistributor => {
+            let pull: bool = p.dist_dir == .ToRouter
+            let (c2, _, h2): (bool, bool, bool) = mini_btn("mr.m.edd", if pull { "Pull <-" } else { "Push ->" }, pull, true, marrow.rect(cx0, dy0 + 16.0f32, cw, 18.0f32))
+            if c2 { p.dist_dir = if pull { .FromRouter } else { .ToRouter }; p_changed = true }
+            if h2 { tip_set(mut tip, "Energy Direction", if pull { "Pull FE into router" } else { "Push FE from router" }) }
+        },
+        .Flinger => {
+            kit_vanilla.mc_label_styled_sdk("mr.m.fsl", "Spd", cx0, dy0 + 4.0f32, 1.0f32, COL_INK, false)
+            let ir1: marrow.InputResult = marrow.Ui.text_edit("mr.m.fs", cs.txt_spd, "0.0", 8u32, marrow.rect(cx0 + 22.0f32, dy0, 40.0f32, 15.0f32), 0u8)
+            if ir1.focused { cs.text_focused = true }
+            if ir1.changed || ir1.submitted {
+                cs.txt_spd = ir1.value
+                let nv: f32 = parse_f32_clamped(cs.txt_spd, p.flinger_speed, FLINGER_MIN_SPEED, FLINGER_MAX_SPEED)
+                if nv != p.flinger_speed { p.flinger_speed = nv; p_changed = true }
+            }
+            kit_vanilla.mc_label_styled_sdk("mr.m.fpl", "Pit", cx0, dy0 + 22.0f32, 1.0f32, COL_INK, false)
+            let ir2: marrow.InputResult = marrow.Ui.text_edit("mr.m.fp", cs.txt_pit, "0.0", 8u32, marrow.rect(cx0 + 22.0f32, dy0 + 18.0f32, 40.0f32, 15.0f32), 0u8)
+            if ir2.focused { cs.text_focused = true }
+            if ir2.changed || ir2.submitted {
+                cs.txt_pit = ir2.value
+                let nv: f32 = parse_f32_clamped(cs.txt_pit, p.flinger_pitch, FLINGER_MIN_PITCH, FLINGER_MAX_PITCH)
+                if nv != p.flinger_pitch { p.flinger_pitch = nv; p_changed = true }
+            }
+            kit_vanilla.mc_label_styled_sdk("mr.m.fyl", "Yaw", cx0, dy0 + 40.0f32, 1.0f32, COL_INK, false)
+            let ir3: marrow.InputResult = marrow.Ui.text_edit("mr.m.fy", cs.txt_yaw, "0.0", 8u32, marrow.rect(cx0 + 22.0f32, dy0 + 36.0f32, 40.0f32, 15.0f32), 0u8)
+            if ir3.focused { cs.text_focused = true }
+            if ir3.changed || ir3.submitted {
+                cs.txt_yaw = ir3.value
+                let nv: f32 = parse_f32_clamped(cs.txt_yaw, p.flinger_yaw, FLINGER_MIN_YAW, FLINGER_MAX_YAW)
+                if nv != p.flinger_yaw { p.flinger_yaw = nv; p_changed = true }
+            }
+        },
+        .Fluid1 | .Fluid2 => {
+            let pull: bool = p.fluid_dir == .ToRouter
+            let (c1, _, h1): (bool, bool, bool) = mini_btn("mr.m.fld", if pull { "Pull <-" } else { "Push ->" }, !pull, true, marrow.rect(cx0, dy0, cw, 15.0f32))
+            if c1 { p.fluid_dir = if pull { .FromRouter } else { .ToRouter }; p_changed = true }
+            if h1 { tip_set(mut tip, "Fluid Direction", if pull { "Pull into router" } else { "Push from router" }) }
+            kit_vanilla.mc_label_styled_sdk("mr.m.fml", "mB", cx0, dy0 + 22.0f32, 1.0f32, COL_INK, false)
+            let ir: marrow.InputResult = marrow.Ui.text_edit("mr.m.fm", cs.txt_fluid_max, "1000", 8u32, marrow.rect(cx0 + 18.0f32, dy0 + 18.0f32, 44.0f32, 15.0f32), 0u8)
+            if ir.focused { cs.text_focused = true }
+            if ir.changed || ir.submitted {
+                cs.txt_fluid_max = ir.value
+                let nv: i32 = parse_i32_clamped(cs.txt_fluid_max, p.fluid_max_xfer, 1i32, 1_000_000i32)
+                if nv != p.fluid_max_xfer { p.fluid_max_xfer = nv; p_changed = true }
+            }
+            let (c2, _, h2): (bool, bool, bool) = mini_btn("mr.m.ffe", if p.fluid_force_empty { "Force+" } else { "Force" }, p.fluid_force_empty, true, marrow.rect(cx0, dy0 + 36.0f32, 36.0f32, 15.0f32))
+            if c2 { p.fluid_force_empty = !p.fluid_force_empty; p_changed = true }
+            if h2 { tip_set(mut tip, "Force Empty", "Replace non-solid blocks when pouring") }
+            let (c3, _, h3): (bool, bool, bool) = mini_btn("mr.m.fra", if p.fluid_reg_abs { "mB" } else { "%" }, p.fluid_reg_abs, true, marrow.rect(cx0 + 39.0f32, dy0 + 36.0f32, 23.0f32, 15.0f32))
+            if c3 { p.fluid_reg_abs = !p.fluid_reg_abs; p_changed = true }
+            if h3 { tip_set(mut tip, "Regulator Unit", if p.fluid_reg_abs { "Absolute mB" } else { "Percentage (0-100%)" }) }
+        },
+        .Player => {
+            let pull: bool = p.player_dir == .ToRouter
+            let (c1, _, h1): (bool, bool, bool) = mini_btn("mr.m.pd", if pull { "Pull <-" } else { "Push ->" }, !pull, true, marrow.rect(cx0, dy0 + 6.0f32, cw, 16.0f32))
+            if c1 { p.player_dir = if pull { .FromRouter } else { .ToRouter }; p_changed = true }
+            if h1 { tip_set(mut tip, "Direction", if pull { "Player -> Router" } else { "Router -> Player" }) }
+            let sl: str = match p.player_section { .Main => "Main", .MainNoHotbar => "NoBar", .Armor => "Armor", .Offhand => "Offhand", .Ender => "Ender" }
+            let (c2, _, h2): (bool, bool, bool) = mini_btn("mr.m.ps", sl, false, true, marrow.rect(cx0, dy0 + 28.0f32, cw, 16.0f32))
+            if c2 { p.player_section = player_sect_from_u8((player_sect_to_u8(p.player_section) + 1u8) % 5u8); p_changed = true }
+            if h2 { tip_set(mut tip, "Section: ${sl}", if p.player_section == .Ender { "Ender Chest write pending core" } else { "Click to cycle" }) }
+        },
+        .Vacuum => {
+            if cs.snap.mod_data.augment_count(ids, .XpVacuum) > 0i32 {
+                let xl: str = if p.vac_xp_type == .BottleOEnchanting { "XP Bottle" } else { fit_text(pretty_path(xp_type_id(p.vac_xp_type)), 56.0f32) }
+                let (c1, _, h1): (bool, bool, bool) = mini_btn("mr.m.vx", xl, true, true, marrow.rect(cx0, dy0 + 8.0f32, cw, 16.0f32))
+                if c1 {
+                    let cur: u8 = xp_type_to_u8(p.vac_xp_type)
+                    let step: u8 = 1u8
+                    while step <= 7u8 {
+                        let cand: XpType = xp_type_from_u8((cur + step) % 7u8)
+                        if rc.xp_type_available(cand) { p.vac_xp_type = cand; p_changed = true; break }
+                        step += 1u8
+                    }
+                }
+                if h1 { tip_set(mut tip, "XP Output", "${xp_type_id(p.vac_xp_type)} (${xp_type_ratio(p.vac_xp_type)} XP)") }
+                let (c2, _, h2): (bool, bool, bool) = mini_btn("mr.m.ve", if p.vac_auto_eject { "Eject+" } else { "Eject" }, p.vac_auto_eject, true, marrow.rect(cx0, dy0 + 28.0f32, cw, 16.0f32))
+                if c2 { p.vac_auto_eject = !p.vac_auto_eject; p_changed = true }
+                if h2 { tip_set(mut tip, "Auto-Eject XP Fluid", "") }
+            }
+        },
+        _ => {},
+    }
+
+    // Filter flags + Termination row (py+80).
+    let fy: f32 = py + 80.0f32
+    let (wl_c, _, wl_h): (bool, bool, bool) = mini_btn("mr.m.wl", if p.flags.white_list { "WL" } else { "BL" }, p.flags.white_list, true, marrow.rect(px + 7.0f32, fy, 22.0f32, 14.0f32))
+    if wl_c { p.flags.white_list = !p.flags.white_list; p_changed = true }
+    if wl_h { tip_set(mut tip, if p.flags.white_list { "Whitelist" } else { "Blacklist" }, "Click to toggle") }
+
+    let (dm_c, _, dm_h): (bool, bool, bool) = mini_btn("mr.m.dmg", "DMG", p.flags.match_damage, true, marrow.rect(px + 31.0f32, fy, 26.0f32, 14.0f32))
+    if dm_c { p.flags.match_damage = !p.flags.match_damage; p_changed = true }
+    if dm_h { tip_set(mut tip, "Match Damage", if p.flags.match_damage { "ON" } else { "OFF" }) }
+
+    let (nb_c, _, nb_h): (bool, bool, bool) = mini_btn("mr.m.nbt", "NBT", p.flags.match_components, true, marrow.rect(px + 59.0f32, fy, 26.0f32, 14.0f32))
+    if nb_c { p.flags.match_components = !p.flags.match_components; p_changed = true }
+    if nb_h { tip_set(mut tip, "Match Components", if p.flags.match_components { "ON" } else { "OFF" }) }
+
+    let (tg_c, _, tg_h): (bool, bool, bool) = mini_btn("mr.m.tag", "TAG", p.flags.match_tags, true, marrow.rect(px + 87.0f32, fy, 26.0f32, 14.0f32))
+    if tg_c { p.flags.match_tags = !p.flags.match_tags; p_changed = true }
+    if tg_h { tip_set(mut tip, "Match Item Tags", if p.flags.match_tags { "ON" } else { "OFF" }) }
+
+    let (ma_c, _, ma_h): (bool, bool, bool) = mini_btn("mr.m.ma", if p.flags.match_all { "ALL" } else { "ANY" }, p.flags.match_all, true, marrow.rect(px + 115.0f32, fy, 26.0f32, 14.0f32))
+    if ma_c { p.flags.match_all = !p.flags.match_all; p_changed = true }
+    if ma_h { tip_set(mut tip, if p.flags.match_all { "Match ALL (AND)" } else { "Match ANY (OR)" }, "") }
+
+    let tl: str = match p.termination { .None => "T:-", .Ran => "T:R", .NotRan => "T:!" }
+    let (tm_c, _, tm_h): (bool, bool, bool) = mini_btn("mr.m.trm", tl, p.termination != .None, true, marrow.rect(px + 143.0f32, fy, 24.0f32, 14.0f32))
+    if tm_c { p.termination = term_from_u8((term_to_u8(p.termination) + 1u8) % 3u8); p_changed = true }
+    if tm_h {
+        let td: str = match p.termination { .None => "Continue to next module", .Ran => "Stop if this module ran", .NotRan => "Stop if this module did not run" }
+        tip_set(mut tip, "Termination", td)
+    }
+
+    // Optional Redstone Augment & Regulator Augment row (py+97).
+    let has_rs_aug: bool = cs.snap.mod_data.augment_count(ids, .Redstone) > 0i32
+    let has_reg_aug: bool = cs.snap.mod_data.augment_count(ids, .Regulator) > 0i32
+    if has_rs_aug {
+        let (rl, rr, rh): (bool, bool, bool) = mini_btn("mr.m.rs", rs_short(p.redstone), p.redstone != .Always, true, marrow.rect(px + 7.0f32, py + 97.0f32, 38.0f32, 14.0f32))
+        if rl || rr { p.redstone = rs_mode_cycle(p.redstone, rl); p_changed = true }
+        if rh { tip_set(mut tip, rs_desc(p.redstone), "Module Redstone Augment") }
+    }
+    if has_reg_aug {
+        let rx: f32 = if has_rs_aug { px + 52.0f32 } else { px + 7.0f32 }
+        kit_vanilla.mc_label_styled_sdk("mr.m.rgl", "Reg:", rx, py + 100.0f32, 1.0f32, COL_INK, false)
+        let (rm, _, _): (bool, bool, bool) = mini_btn("mr.m.rgm", "-", false, p.regulator > 0i32, marrow.rect(rx + 26.0f32, py + 97.0f32, 14.0f32, 14.0f32))
+        let ir: marrow.InputResult = marrow.Ui.text_edit("mr.m.rgi", cs.txt_reg, "0", 7u32, marrow.rect(rx + 42.0f32, py + 97.0f32, 42.0f32, 14.0f32), 0u8)
+        let (rp, _, _): (bool, bool, bool) = mini_btn("mr.m.rgp", "+", false, true, marrow.rect(rx + 86.0f32, py + 97.0f32, 14.0f32, 14.0f32))
+        if ir.focused { cs.text_focused = true }
+        if rm && p.regulator > 0i32 { p.regulator -= 1i32; cs.txt_reg = "${p.regulator}"; p_changed = true }
+        if rp { p.regulator = clamp_i32(p.regulator + 1i32, 0i32, 1_000_000i32); cs.txt_reg = "${p.regulator}"; p_changed = true }
+        if ir.changed || ir.submitted {
+            cs.txt_reg = ir.value
+            let nv: i32 = parse_i32_clamped(cs.txt_reg, p.regulator, 0i32, 1_000_000i32)
+            if nv != p.regulator { p.regulator = nv; p_changed = true }
+        }
+    }
+
+    if p_changed {
+        cs.snap.mod_data.params = p
+        send_c2s(.ModuleSettings { session_id: sid, params: p })
+    }
+
+    // Player inventory centered at px+28.
+    draw_player_inv(th, mut cs, mut rc, ids, px + 28.0f32, py + 119.0f32, mx, my, mmb, shift, mut tip)
+}
+
+priv fn draw_bulk_filter_screen(
+    mut cs: ClientState, mut rc: RegistryCache, ids: IdCache,
+    vw: f32, vh: f32, mx: f32, my: f32, mmb: bool, shift: bool, mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let w: f32 = 176.0f32
+    let h: f32 = 228.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - h) * 0.5f32)
+    let sid: u32 = cs.snap.session_id
+    let dummy_rule: InspectRule = InspectRule { subject: .None, op: .None, target: 0i32 }
+    kit_vanilla.container_panel_sdk(th, "mr.bf.panel", "", marrow.rect(px, py, w, h))
+    let off: f32 = draw_back_btn(cs, px, py, mut tip)
+    kit_vanilla.mc_label_styled_sdk("mr.bf.t", "Bulk Filter", px + 8.0f32 + off, py + 7.0f32, 1.0f32, COL_INK, false)
+
+    let in_router: bool = cs.snap.loc.kind == .RouterModuleFilter
+    let (cc, _, ch): (bool, bool, bool) = mini_btn("mr.bf.clr", "Clr", false, true, marrow.rect(px + 144.0f32, py + 5.0f32, 25.0f32, 13.0f32))
+    if cc { send_c2s(.FilterEdit { session_id: sid, op: FOP_CLEAR, idx: 0u8, text: "", rule: dummy_rule }) }
+    if ch { tip_set(mut tip, "Clear", "Remove all 54 filter entries") }
+    if in_router {
+        let (mc, _, mh): (bool, bool, bool) = mini_btn("mr.bf.mrg", "Mrg", false, true, marrow.rect(px + 116.0f32, py + 5.0f32, 25.0f32, 13.0f32))
+        if mc { send_c2s(.FilterEdit { session_id: sid, op: FOP_BULK_MERGE, idx: 0u8, text: "", rule: dummy_rule }) }
+        if mh { tip_set(mut tip, "Merge", "Merge items from module target") }
+        let (lc, _, lh): (bool, bool, bool) = mini_btn("mr.bf.ld", "Ld", false, true, marrow.rect(px + 91.0f32, py + 5.0f32, 22.0f32, 13.0f32))
+        if lc { send_c2s(.FilterEdit { session_id: sid, op: FOP_BULK_LOAD, idx: 0u8, text: "", rule: dummy_rule }) }
+        if lh { tip_set(mut tip, "Load", "Replace with items from module target") }
+    }
+
+    let i: u64 = 0u64
+    while i < N_BULK_FILTER_SLOTS && i < cs.snap.flt_data.bulk.len() {
+        let c: u64 = i % 9u64
+        let r: u64 = i / 9u64
+        let sr: marrow.Rect = marrow.rect(px + 7.0f32 + c.to_f32() * 18.0f32, py + 22.0f32 + r.to_f32() * 18.0f32, 18.0f32, 18.0f32)
+        let iv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.flt_data.bulk[i])
+        let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.bf.s.${i}", iv, marrow.SLOT_FLAG_GHOST, sr)
+        let hov: bool = pt_in(mx, my, sr)
+        send_slot_action(sid, ZONE_BULK, i.to_u8(), sa, false)
+        if hov && cs.snap.carried.is_empty() && !cs.snap.flt_data.bulk[i].is_empty() {
+            tip_set_item(mut tip, ids, cs.cfg, mut cs.snap.flt_data.bulk[i], shift, "Ghost filter slot")
+        }
+        i += 1u64
+    }
+    draw_player_inv(th, mut cs, mut rc, ids, px + 7.0f32, py + 144.0f32, mx, my, mmb, shift, mut tip)
+}
+
+priv fn draw_string_list_well(
+    th: kit_vanilla.VanillaTheme, id: str, r: marrow.Rect,
+    items: Vec<str>, session_id: u32, prefix: str, suffix: str,
+) needs { marrow.Ui, marrow.Net } {
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, id, r)
+    let dummy: InspectRule = InspectRule { subject: .None, op: .None, target: 0i32 }
+    if items.is_empty() {
+        kit_vanilla.mc_label_styled_sdk("${id}.e", "(empty)", inner.x + 4.0f32, inner.y + 4.0f32, 1.0f32, 0xE6E6_E6FFu32, true)
+        return
+    }
+    let i: u64 = 0u64
+    while i < items.len() && i < MAX_SMART_FILTER_ENTRIES {
+        let ry: f32 = inner.y + i.to_f32() * 14.0f32
+        if (i % 2u64) == 1u64 { fill_rect(marrow.rect(inner.x, ry, inner.w, 14.0f32), COL_ROW_ALT) }
+        let lbl: str = fit_text("${prefix}${items[i]}${suffix}", inner.w - 20.0f32)
+        kit_vanilla.mc_label_styled_sdk("${id}.r.${i}", lbl, inner.x + 3.0f32, ry + 3.0f32, 1.0f32, COL_WHITE, true)
+        let (xc, _, _): (bool, bool, bool) = mini_btn("${id}.x.${i}", "x", false, true, marrow.rect(inner.x + inner.w - 14.0f32, ry + 1.0f32, 12.0f32, 12.0f32))
+        if xc { send_c2s(.FilterEdit { session_id: session_id, op: FOP_REMOVE_IDX, idx: i.to_u8(), text: "", rule: dummy }) }
+        i += 1u64
+    }
+}
+
+priv fn draw_mod_filter_screen(
+    mut cs: ClientState, mut rc: RegistryCache, ids: IdCache,
+    vw: f32, vh: f32, mx: f32, my: f32, mmb: bool, shift: bool, mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let w: f32 = 176.0f32; let h: f32 = 200.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - h) * 0.5f32)
+    let sid: u32 = cs.snap.session_id
+    let dummy: InspectRule = InspectRule { subject: .None, op: .None, target: 0i32 }
+    kit_vanilla.container_panel_sdk(th, "mr.mf.panel", "", marrow.rect(px, py, w, h))
+    let off: f32 = draw_back_btn(cs, px, py, mut tip)
+    kit_vanilla.mc_label_styled_sdk("mr.mf.t", "Mod Filter", px + 8.0f32 + off, py + 7.0f32, 1.0f32, COL_INK, false)
+
+    let sr: marrow.Rect = marrow.rect(px + 7.0f32, py + 22.0f32, 18.0f32, 18.0f32)
+    let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.mf.smp", marrow.item_view_empty(), marrow.SLOT_FLAG_GHOST, sr)
+    send_slot_action(sid, ZONE_SAMPLE, 0u8, sa, false)
+    if pt_in(mx, my, sr) { tip_set(mut tip, "Drop item here", "Adds its mod namespace (or shift-click)") }
+    let (cc, _, _): (bool, bool, bool) = mini_btn("mr.mf.clr", "Clr", false, true, marrow.rect(px + 7.0f32, py + 44.0f32, 24.0f32, 14.0f32))
+    if cc { send_c2s(.FilterEdit { session_id: sid, op: FOP_CLEAR, idx: 0u8, text: "", rule: dummy }) }
+
+    draw_string_list_well(th, "mr.mf.w", marrow.rect(px + 35.0f32, py + 22.0f32, 134.0f32, 88.0f32), cs.snap.flt_data.strings, sid, "", "")
+    draw_player_inv(th, mut cs, mut rc, ids, px + 7.0f32, py + 116.0f32, mx, my, mmb, shift, mut tip)
+}
+
+priv fn draw_tag_filter_screen(
+    mut cs: ClientState, mut rc: RegistryCache, ids: IdCache,
+    vw: f32, vh: f32, mx: f32, my: f32, mmb: bool, shift: bool, mut tip: TipBox,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Assets, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let w: f32 = 228.0f32; let h: f32 = 212.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - h) * 0.5f32)
+    let sid: u32 = cs.snap.session_id
+    let dummy: InspectRule = InspectRule { subject: .None, op: .None, target: 0i32 }
+    kit_vanilla.container_panel_sdk(th, "mr.tf.panel", "", marrow.rect(px, py, w, h))
+    let off: f32 = draw_back_btn(cs, px, py, mut tip)
+    kit_vanilla.mc_label_styled_sdk("mr.tf.t", "Tag Filter", px + 8.0f32 + off, py + 7.0f32, 1.0f32, COL_INK, false)
+
+    let sr: marrow.Rect = marrow.rect(px + 7.0f32, py + 22.0f32, 18.0f32, 18.0f32)
+    let siv: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.sample)
+    let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "mr.tf.smp", siv, marrow.SLOT_FLAG_GHOST, sr)
+    send_slot_action(sid, ZONE_SAMPLE, 0u8, sa, false)
+    if pt_in(mx, my, sr) { tip_set(mut tip, "Sample Item", "Place item to list its tags") }
+    let (cc, _, _): (bool, bool, bool) = mini_btn("mr.tf.clr", "Clr", false, true, marrow.rect(px + 195.0f32, py + 5.0f32, 26.0f32, 13.0f32))
+    if cc { send_c2s(.FilterEdit { session_id: sid, op: FOP_CLEAR, idx: 0u8, text: "", rule: dummy }) }
+
+    // Left well: candidate tags from sample item.
+    let cand_tags: Vec<str> = if cs.snap.sample.is_empty() { Vec.new<str>() } else { query_entry_tag_names(marrow.TAG_KIND_ITEM, cs.snap.sample.item_hash) }
+    let lw: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "mr.tf.lw", marrow.rect(px + 28.0f32, py + 22.0f32, 92.0f32, 90.0f32))
+    let max_rows: u64 = 6u64
+    let i: u64 = 0u64
+    while i < cand_tags.len() && i < max_rows {
+        let ry: f32 = lw.y + i.to_f32() * 14.0f32
+        let rr: marrow.Rect = marrow.rect(lw.x, ry, lw.w, 14.0f32)
+        if kit_vanilla.mc_list_row_sdk(th, "mr.tf.c.${i}", fit_text(cand_tags[i], lw.w - 4.0f32), false, rr) {
+            send_c2s(.FilterEdit { session_id: sid, op: FOP_ADD_STR, idx: 0u8, text: cand_tags[i].clone(), rule: dummy })
+        }
+        if pt_in(mx, my, rr) { tip_set(mut tip, "#${cand_tags[i]}", "Click to add") }
+        i += 1u64
+    }
+    // Right well: active tags.
+    draw_string_list_well(th, "mr.tf.rw", marrow.rect(px + 124.0f32, py + 22.0f32, 97.0f32, 90.0f32), cs.snap.flt_data.strings, sid, "#", "")
+    draw_player_inv(th, mut cs, mut rc, ids, px + 33.0f32, py + 126.0f32, mx, my, mmb, shift, mut tip)
+}
+
+priv fn draw_regex_filter_screen(mut cs: ClientState, vw: f32, vh: f32, mut tip: TipBox) needs { marrow.Ui, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let w: f32 = 216.0f32; let h: f32 = 148.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - h) * 0.5f32)
+    let sid: u32 = cs.snap.session_id
+    let dummy: InspectRule = InspectRule { subject: .None, op: .None, target: 0i32 }
+    kit_vanilla.container_panel_sdk(th, "mr.rf.panel", "", marrow.rect(px, py, w, h))
+    let off: f32 = draw_back_btn(cs, px, py, mut tip)
+    kit_vanilla.mc_label_styled_sdk("mr.rf.t", "Regex Filter", px + 8.0f32 + off, py + 7.0f32, 1.0f32, COL_INK, false)
+
+    let ir: marrow.InputResult = marrow.Ui.text_edit("mr.rf.in", cs.txt_regex, "e.g. _ingot$", 128u32, marrow.rect(px + 8.0f32, py + 22.0f32, 138.0f32, 16.0f32), 0u8)
+    if ir.focused { cs.text_focused = true }
+    if ir.changed { cs.txt_regex = ir.value }
+    let valid: bool = regex_validate(cs.txt_regex.trim())
+    let can_add: bool = valid && cs.snap.flt_data.strings.len() < MAX_SMART_FILTER_ENTRIES
+    let (ac, _, _): (bool, bool, bool) = mini_btn("mr.rf.add", "Add", can_add, can_add, marrow.rect(px + 149.0f32, py + 22.0f32, 30.0f32, 16.0f32))
+    let (cc, _, _): (bool, bool, bool) = mini_btn("mr.rf.clr", "Clr", false, true, marrow.rect(px + 182.0f32, py + 22.0f32, 26.0f32, 16.0f32))
+    if (ac || ir.submitted) && can_add {
+        send_c2s(.FilterEdit { session_id: sid, op: FOP_ADD_STR, idx: 0u8, text: cs.txt_regex.trim(), rule: dummy })
+        cs.txt_regex = ""
+    }
+    if cc { send_c2s(.FilterEdit { session_id: sid, op: FOP_CLEAR, idx: 0u8, text: "", rule: dummy }) }
+    if !cs.txt_regex.trim().is_empty() {
+        let st_txt: str = if valid { "Valid (matches item path)" } else { "Invalid or too complex" }
+        kit_vanilla.mc_label_styled_sdk("mr.rf.st", st_txt, px + 8.0f32, py + 41.0f32, 1.0f32, if valid { COL_OK_INK } else { COL_ERR_INK }, false)
+    } else {
+        kit_vanilla.mc_label_styled_sdk("mr.rf.st", "Case-insensitive, linear-time", px + 8.0f32, py + 41.0f32, 1.0f32, COL_INK_MUTED, false)
+    }
+    draw_string_list_well(th, "mr.rf.w", marrow.rect(px + 8.0f32, py + 52.0f32, 200.0f32, 88.0f32), cs.snap.flt_data.strings, sid, "/", "/")
+}
+
+priv fn draw_inspection_filter_screen(mut cs: ClientState, vw: f32, vh: f32, mut tip: TipBox) needs { marrow.Ui, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let w: f32 = 224.0f32; let h: f32 = 158.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - h) * 0.5f32)
+    let sid: u32 = cs.snap.session_id
+    let dummy: InspectRule = InspectRule { subject: .None, op: .None, target: 0i32 }
+    kit_vanilla.container_panel_sdk(th, "mr.if.panel", "", marrow.rect(px, py, w, h))
+    let off: f32 = draw_back_btn(cs, px, py, mut tip)
+    kit_vanilla.mc_label_styled_sdk("mr.if.t", "Inspection Filter", px + 8.0f32 + off, py + 7.0f32, 1.0f32, COL_INK, false)
+
+    let (sc, _, _): (bool, bool, bool) = mini_btn("mr.if.sb", insp_subj_label(cs.insp_subj), false, true, marrow.rect(px + 8.0f32, py + 22.0f32, 68.0f32, 16.0f32))
+    if sc {
+        let nxt: u8 = (insp_subj_to_u8(cs.insp_subj) % 5u8) + 1u8
+        cs.insp_subj = insp_subj_from_u8(nxt)
+    }
+    let (oc, _, _): (bool, bool, bool) = mini_btn("mr.if.op", insp_op_symbol(cs.insp_op), false, true, marrow.rect(px + 79.0f32, py + 22.0f32, 24.0f32, 16.0f32))
+    if oc {
+        let nxt: u8 = (insp_op_to_u8(cs.insp_op) % 6u8) + 1u8
+        cs.insp_op = insp_op_from_u8(nxt)
+    }
+    let ir: marrow.InputResult = marrow.Ui.text_edit("mr.if.v", cs.txt_insp_val, "0", 7u32, marrow.rect(px + 106.0f32, py + 22.0f32, 48.0f32, 16.0f32), 0u8)
+    if ir.focused { cs.text_focused = true }
+    if ir.changed { cs.txt_insp_val = ir.value }
+    let can_add: bool = cs.snap.flt_data.rules.len() < MAX_SMART_FILTER_ENTRIES
+    let (ac, _, _): (bool, bool, bool) = mini_btn("mr.if.add", "Add", can_add, can_add, marrow.rect(px + 157.0f32, py + 22.0f32, 30.0f32, 16.0f32))
+    if ac && can_add {
+        let tv: i32 = parse_i32_clamped(cs.txt_insp_val, 0i32, -1i32, 1_000_000i32)
+        send_c2s(.FilterEdit { session_id: sid, op: FOP_ADD_RULE, idx: 0u8, text: "", rule: InspectRule { subject: cs.insp_subj, op: cs.insp_op, target: tv } })
+    }
+    let (cc, _, _): (bool, bool, bool) = mini_btn("mr.if.clr", "Clr", false, true, marrow.rect(px + 190.0f32, py + 22.0f32, 26.0f32, 16.0f32))
+    if cc { send_c2s(.FilterEdit { session_id: sid, op: FOP_CLEAR, idx: 0u8, text: "", rule: dummy }) }
+
+    let (mc, _, _): (bool, bool, bool) = mini_btn("mr.if.ma", if cs.snap.flt_data.match_all { "Match: ALL" } else { "Match: ANY" }, cs.snap.flt_data.match_all, true, marrow.rect(px + 8.0f32, py + 41.0f32, 74.0f32, 14.0f32))
+    if mc { send_c2s(.FilterEdit { session_id: sid, op: FOP_TOGGLE_MATCH_ALL, idx: 0u8, text: "", rule: dummy }) }
+
+    let labels: Vec<str> = Vec.with_capacity<str>(cs.snap.flt_data.rules.len())
+    let i: u64 = 0u64
+    while i < cs.snap.flt_data.rules.len() {
+        let r: InspectRule = cs.snap.flt_data.rules[i]
+        labels.push("${insp_subj_label(r.subject)} ${insp_op_symbol(r.op)} ${r.target}${insp_subj_suffix(r.subject)}")
+        i += 1u64
+    }
+    draw_string_list_well(th, "mr.if.w", marrow.rect(px + 8.0f32, py + 58.0f32, 208.0f32, 90.0f32), labels, sid, "", "")
+}
+
+priv fn draw_sync_screen(mut cs: ClientState, vw: f32, vh: f32, mut tip: TipBox) needs { marrow.Ui, marrow.Net } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let w: f32 = 180.0f32; let h: f32 = 90.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - h) * 0.5f32)
+    let sid: u32 = cs.snap.session_id
+    let max_t: i32 = if cs.cfg.base_tick_rate > 1i32 { cs.cfg.base_tick_rate - 1i32 } else { 0i32 }
+    let cur: i32 = clamp_i32(cs.snap.sync_tuning, 0i32, max_t)
+    kit_vanilla.container_panel_sdk(th, "mr.sy.panel", "", marrow.rect(px, py, w, h))
+    let off: f32 = draw_back_btn(cs, px, py, mut tip)
+    kit_vanilla.mc_label_styled_sdk("mr.sy.t", "Sync Upgrade", px + 8.0f32 + off, py + 7.0f32, 1.0f32, COL_INK, false)
+
+    let (dm, _, _): (bool, bool, bool) = mini_btn("mr.sy.m", "-", false, cur > 0i32, marrow.rect(px + 8.0f32, py + 28.0f32, 18.0f32, 18.0f32))
+    let nv_f: f32 = kit_vanilla.mc_slider_sdk(th, "mr.sy.sl", "Tick: ${cur}", cur.to_f32(), 0.0f32, max_t.to_f32(), 1.0f32, marrow.rect(px + 29.0f32, py + 28.0f32, 122.0f32, 18.0f32))
+    let (dp, _, _): (bool, bool, bool) = mini_btn("mr.sy.p", "+", false, cur < max_t, marrow.rect(px + 154.0f32, py + 28.0f32, 18.0f32, 18.0f32))
+    let next: i32 = clamp_i32((nv_f + 0.5f32).to_i32(), 0i32, max_t)
+    if dm && cur > 0i32 { next = cur - 1i32 }
+    if dp && cur < max_t { next = cur + 1i32 }
+    if next != cur {
+        cs.snap.sync_tuning = next
+        send_c2s(.SyncTuning { session_id: sid, tuning: next })
+    }
+    if kit_vanilla.mc_button_sdk(th, "mr.sy.done", "Done", true, marrow.rect(px + 50.0f32, py + 58.0f32, 80.0f32, 20.0f32)) {
+        if cs.snap.loc.has_parent() {
+            send_c2s(.Navigate { session_id: sid, nav: NAV_BACK, idx: 0u8 })
+        } else {
+            client_close_screen(mut cs, true)
+        }
+    }
+}
+
+priv fn cfg_bool_row(id: str, label: str, val: bool, x: f32, y: f32, w: f32) -> bool needs { marrow.Ui } {
+    kit_vanilla.mc_label_styled_sdk("${id}.l", label, x + 4.0f32, y + 4.0f32, 1.0f32, COL_WHITE, true)
+    let (lc, _, _): (bool, bool, bool) = mini_btn("${id}.b", if val { "ON" } else { "OFF" }, val, true, marrow.rect(x + w - 40.0f32, y + 1.0f32, 36.0f32, 14.0f32))
+    if lc { !val } else { val }
+}
+
+priv fn cfg_int_row(id: str, label: str, val: i32, step: i32, lo: i32, hi: i32, x: f32, y: f32, w: f32) -> i32 needs { marrow.Ui } {
+    kit_vanilla.mc_label_styled_sdk("${id}.l", label, x + 4.0f32, y + 4.0f32, 1.0f32, COL_WHITE, true)
+    let (dm, _, _): (bool, bool, bool) = mini_btn("${id}.m", "-", false, val > lo, marrow.rect(x + w - 84.0f32, y + 1.0f32, 14.0f32, 14.0f32))
+    let vt: str = fmt_commas(val.to_i64())
+    let vw: f32 = marrow.Ui.measure_text(vt, 0u8, 1.0f32, 0u8)
+    kit_vanilla.mc_label_styled_sdk("${id}.v", vt, kit_vanilla.snap_px(x + w - 43.0f32 - vw * 0.5f32), y + 4.0f32, 1.0f32, COL_AQUA, true)
+    let (dp, _, _): (bool, bool, bool) = mini_btn("${id}.p", "+", false, val < hi, marrow.rect(x + w - 18.0f32, y + 1.0f32, 14.0f32, 14.0f32))
+    if dm { clamp_i32(val - step, lo, hi) } else if dp { clamp_i32(val + step, lo, hi) } else { val }
+}
+
+priv fn draw_config_screen(mut cs: ClientState, vw: f32, vh: f32) needs { marrow.Ui, marrow.Input, marrow.Net, marrow.Save } {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let w: f32 = 280.0f32; let h: f32 = 228.0f32
+    let px: f32 = kit_vanilla.snap_px((vw - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((vh - h) * 0.5f32)
+    kit_vanilla.container_panel_sdk(th, "mr.cf.panel", "Modular Routers Config", marrow.rect(px, py, w, h))
+
+    let tabs: [str; 4] = ["Client", "Router", "Modules", "Energy"]
+    let ti: u64 = 0u64
+    while ti < 4u64 {
+        let tr: marrow.Rect = marrow.rect(px + 8.0f32 + ti.to_f32() * 66.0f32, py + 19.0f32, 64.0f32, 16.0f32)
+        if kit_vanilla.mc_tab_sdk(th, "mr.cf.tab.${ti}", tabs[ti], cs.cfg_tab == ti.to_u8(), tr) {
+            cs.cfg_tab = ti.to_u8()
+            cs.cfg_scroll = 0.0f32
+        }
+        ti += 1u64
+    }
+
+    let well_r: marrow.Rect = marrow.rect(px + 8.0f32, py + 37.0f32, w - 26.0f32, 158.0f32)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "mr.cf.w", well_r)
+    let row_h: f32 = 17.0f32
+    let n_rows: u64 = match cs.cfg_tab { 0u8 => 5u64, 1u8 => 11u64, 2u8 => 23u64, _ => 22u64 }
+    let content_h: f32 = n_rows.to_f32() * row_h
+    let sd: f32 = marrow.Input.scroll_delta()
+    if sd != 0.0f32 {
+        let max_sc: f32 = if content_h > inner.h { content_h - inner.h } else { 0.0f32 }
+        cs.cfg_scroll = clamp_f32_finite(cs.cfg_scroll - sd * 16.0f32, 0.0f32, max_sc, 0.0f32)
+    }
+    cs.cfg_scroll = kit_vanilla.mc_scrollbar_sdk(th, "mr.cf.sb", marrow.rect(px + w - 16.0f32, py + 37.0f32, 8.0f32, 158.0f32), inner.h, content_h, cs.cfg_scroll)
+
+    marrow.Ui.push_clip(inner)
+    let y0: f32 = kit_vanilla.snap_px(inner.y - cs.cfg_scroll)
+    let rw: f32 = inner.w
+    let x0: f32 = inner.x
+    if cs.cfg_tab == 0u8 {
+        cs.cfg_draft.always_show_settings = cfg_bool_row("mr.cf.c0", "Always show tooltip settings", cs.cfg_draft.always_show_settings, x0, y0, rw)
+        cs.cfg_draft.module_gui_tint = cfg_bool_row("mr.cf.c1", "Tint module GUI background", cs.cfg_draft.module_gui_tint, x0, y0 + row_h, rw)
+        cs.cfg_draft.render_flying_items = cfg_bool_row("mr.cf.c2", "Render 3D flying items", cs.cfg_draft.render_flying_items, x0, y0 + row_h * 2.0f32, rw)
+        cs.cfg_draft.held_shows_camo = cfg_bool_row("mr.cf.c3", "Highlight camo routers", cs.cfg_draft.held_shows_camo, x0, y0 + row_h * 3.0f32, rw)
+        let bvp: i32 = cfg_int_row("mr.cf.c4", "Bleep volume (%)", (cs.cfg_draft.bleep_volume * 100.0f32 + 0.5f32).to_i32(), 10i32, 0i32, 200i32, x0, y0 + row_h * 4.0f32, rw)
+        cs.cfg_draft.bleep_volume = bvp.to_f32() / 100.0f32
+    } else if cs.cfg_tab == 1u8 {
+        cs.cfg_draft.base_tick_rate = cfg_int_row("mr.cf.r0", "Base tick rate", cs.cfg_draft.base_tick_rate, 1i32, 1i32, 1200i32, x0, y0, rw)
+        cs.cfg_draft.ticks_per_upgrade = cfg_int_row("mr.cf.r1", "Ticks per Speed Upgrade", cs.cfg_draft.ticks_per_upgrade, 1i32, 1i32, 100i32, x0, y0 + row_h, rw)
+        cs.cfg_draft.hard_min_tick_rate = cfg_int_row("mr.cf.r2", "Hard min tick rate", cs.cfg_draft.hard_min_tick_rate, 1i32, 1i32, cs.cfg_draft.base_tick_rate, x0, y0 + row_h * 2.0f32, rw)
+        cs.cfg_draft.eco_timeout = cfg_int_row("mr.cf.r3", "Eco timeout (ticks)", cs.cfg_draft.eco_timeout, 20i32, 1i32, 72_000i32, x0, y0 + row_h * 3.0f32, rw)
+        cs.cfg_draft.low_power_tick_rate = cfg_int_row("mr.cf.r4", "Eco tick rate", cs.cfg_draft.low_power_tick_rate, 20i32, 1i32, 72_000i32, x0, y0 + row_h * 4.0f32, rw)
+        cs.cfg_draft.fluid_base_rate = cfg_int_row("mr.cf.r5", "Fluid base (mB/t)", cs.cfg_draft.fluid_base_rate, 10i32, 1i32, 10_000i32, x0, y0 + row_h * 5.0f32, rw)
+        cs.cfg_draft.fluid_max_rate = cfg_int_row("mr.cf.r6", "Fluid max (mB/t)", cs.cfg_draft.fluid_max_rate, 50i32, cs.cfg_draft.fluid_base_rate, 100_000i32, x0, y0 + row_h * 6.0f32, rw)
+        cs.cfg_draft.mb_per_fluid_upgrade = cfg_int_row("mr.cf.r7", "mB/t per Fluid Upgrade", cs.cfg_draft.mb_per_fluid_upgrade, 5i32, 1i32, 10_000i32, x0, y0 + row_h * 7.0f32, rw)
+        cs.cfg_draft.fe_per_energy_upgrade = cfg_int_row("mr.cf.r8", "FE per Energy Upgrade", cs.cfg_draft.fe_per_energy_upgrade, 10_000i32, 1000i32, 10_000_000i32, x0, y0 + row_h * 8.0f32, rw)
+        cs.cfg_draft.fe_xfer_per_energy_upgrade = cfg_int_row("mr.cf.r9", "FE/t per Energy Upgrade", cs.cfg_draft.fe_xfer_per_energy_upgrade, 250i32, 100i32, 10_000_000i32, x0, y0 + row_h * 9.0f32, rw)
+        cs.cfg_draft.block_break_xp_drops = cfg_bool_row("mr.cf.r10", "Block break XP drops", cs.cfg_draft.block_break_xp_drops, x0, y0 + row_h * 10.0f32, rw)
+    } else if cs.cfg_tab == 2u8 {
+        cs.cfg_draft.sender1_base = cfg_int_row("mr.cf.m0", "Sender Mk1 base range", cs.cfg_draft.sender1_base, 1i32, 1i32, 256i32, x0, y0, rw)
+        cs.cfg_draft.sender1_max = cfg_int_row("mr.cf.m1", "Sender Mk1 max range", cs.cfg_draft.sender1_max, 1i32, cs.cfg_draft.sender1_base, 256i32, x0, y0 + row_h, rw)
+        cs.cfg_draft.sender2_base = cfg_int_row("mr.cf.m2", "Sender Mk2 base range", cs.cfg_draft.sender2_base, 2i32, 1i32, 256i32, x0, y0 + row_h * 2.0f32, rw)
+        cs.cfg_draft.sender2_max = cfg_int_row("mr.cf.m3", "Sender Mk2 max range", cs.cfg_draft.sender2_max, 2i32, cs.cfg_draft.sender2_base, 256i32, x0, y0 + row_h * 3.0f32, rw)
+        cs.cfg_draft.puller2_base = cfg_int_row("mr.cf.m4", "Puller Mk2 base range", cs.cfg_draft.puller2_base, 1i32, 1i32, 256i32, x0, y0 + row_h * 4.0f32, rw)
+        cs.cfg_draft.puller2_max = cfg_int_row("mr.cf.m5", "Puller Mk2 max range", cs.cfg_draft.puller2_max, 1i32, cs.cfg_draft.puller2_base, 256i32, x0, y0 + row_h * 5.0f32, rw)
+        cs.cfg_draft.vacuum_base = cfg_int_row("mr.cf.m6", "Vacuum base range", cs.cfg_draft.vacuum_base, 1i32, 1i32, 64i32, x0, y0 + row_h * 6.0f32, rw)
+        cs.cfg_draft.vacuum_max = cfg_int_row("mr.cf.m7", "Vacuum max range", cs.cfg_draft.vacuum_max, 1i32, cs.cfg_draft.vacuum_base, 64i32, x0, y0 + row_h * 7.0f32, rw)
+        cs.cfg_draft.extruder1_base = cfg_int_row("mr.cf.m8", "Extruder Mk1 base", cs.cfg_draft.extruder1_base, 2i32, 1i32, 128i32, x0, y0 + row_h * 8.0f32, rw)
+        cs.cfg_draft.extruder1_max = cfg_int_row("mr.cf.m9", "Extruder Mk1 max", cs.cfg_draft.extruder1_max, 2i32, cs.cfg_draft.extruder1_base, 128i32, x0, y0 + row_h * 9.0f32, rw)
+        cs.cfg_draft.extruder2_base = cfg_int_row("mr.cf.m10", "Extruder Mk2 base", cs.cfg_draft.extruder2_base, 4i32, 1i32, 128i32, x0, y0 + row_h * 10.0f32, rw)
+        cs.cfg_draft.extruder2_max = cfg_int_row("mr.cf.m11", "Extruder Mk2 max", cs.cfg_draft.extruder2_max, 4i32, cs.cfg_draft.extruder2_base, 128i32, x0, y0 + row_h * 11.0f32, rw)
+        cs.cfg_draft.fluid2_base = cfg_int_row("mr.cf.m12", "Fluid Mk2 base range", cs.cfg_draft.fluid2_base, 1i32, 1i32, 256i32, x0, y0 + row_h * 12.0f32, rw)
+        cs.cfg_draft.fluid2_max = cfg_int_row("mr.cf.m13", "Fluid Mk2 max range", cs.cfg_draft.fluid2_max, 1i32, cs.cfg_draft.fluid2_base, 256i32, x0, y0 + row_h * 13.0f32, rw)
+        cs.cfg_draft.sender_particles = cfg_bool_row("mr.cf.m14", "Sender beams", cs.cfg_draft.sender_particles, x0, y0 + row_h * 14.0f32, rw)
+        cs.cfg_draft.puller_particles = cfg_bool_row("mr.cf.m15", "Puller beams", cs.cfg_draft.puller_particles, x0, y0 + row_h * 15.0f32, rw)
+        cs.cfg_draft.placer_particles = cfg_bool_row("mr.cf.m16", "Placer particles", cs.cfg_draft.placer_particles, x0, y0 + row_h * 16.0f32, rw)
+        cs.cfg_draft.breaker_particles = cfg_bool_row("mr.cf.m17", "Breaker particles", cs.cfg_draft.breaker_particles, x0, y0 + row_h * 17.0f32, rw)
+        cs.cfg_draft.vacuum_particles = cfg_bool_row("mr.cf.m18", "Vacuum particles", cs.cfg_draft.vacuum_particles, x0, y0 + row_h * 18.0f32, rw)
+        cs.cfg_draft.flinger_effects = cfg_bool_row("mr.cf.m19", "Flinger effects", cs.cfg_draft.flinger_effects, x0, y0 + row_h * 19.0f32, rw)
+        cs.cfg_draft.extruder_sound = cfg_bool_row("mr.cf.m20", "Extruder sound", cs.cfg_draft.extruder_sound, x0, y0 + row_h * 20.0f32, rw)
+        cs.cfg_draft.extruder_push_entities = cfg_bool_row("mr.cf.m21", "Extruder push entities", cs.cfg_draft.extruder_push_entities, x0, y0 + row_h * 21.0f32, rw)
+        cs.cfg_draft.breaker_harvest_limit = cfg_bool_row("mr.cf.m22", "Breaker harvest limit", cs.cfg_draft.breaker_harvest_limit, x0, y0 + row_h * 22.0f32, rw)
+    } else {
+        cs.cfg_draft.activator_attack_cost = cfg_int_row("mr.cf.ea", "Activator (Attack) FE", cs.cfg_draft.activator_attack_cost, 25i32, 0i32, 100_000i32, x0, y0, rw)
+        let row: u64 = 1u64
+        let mi: u64 = 0u64
+        while mi < 22u64 {
+            if module_from_u8(mi.to_u8()) is .Some(mk) {
+                if mk != .Creative {
+                    let lbl: str = "${pretty_path(module_path(mk))} FE"
+                    cs.cfg_draft.energy_costs[mi] = cfg_int_row("mr.cf.e.${mi}", fit_text(lbl, rw - 92.0f32), cs.cfg_draft.energy_costs[mi], 10i32, 0i32, 100_000i32, x0, y0 + row.to_f32() * row_h, rw)
+                    row += 1u64
+                }
+            }
+            mi += 1u64
+        }
+    }
+    marrow.Ui.pop_clip()
+
+    if kit_vanilla.mc_button_sdk(th, "mr.cf.save", "Save", true, marrow.rect(px + 8.0f32, py + 201.0f32, 84.0f32, 19.0f32)) {
+        cs.cfg = cs.cfg_draft.clone_cfg()
+        save_client_config(cs.cfg)
+        send_c2s(.SaveCommonConfig { cfg: cs.cfg_draft.clone_cfg() })
+        client_close_screen(mut cs, false)
+    }
+    if kit_vanilla.mc_button_sdk(th, "mr.cf.rst", "Reset", true, marrow.rect(px + 98.0f32, py + 201.0f32, 84.0f32, 19.0f32)) {
+        cs.cfg_draft = MrConfig.default()
+    }
+    if kit_vanilla.mc_button_sdk(th, "mr.cf.cls", "Cancel", true, marrow.rect(px + 188.0f32, py + 201.0f32, 84.0f32, 19.0f32)) {
+        client_close_screen(mut cs, false)
+    }
+}
+
+/// Renders the active Modular Routers screen (no-op when closed or when another screen is active).
+pub fn render_gui(mut cs: ClientState, mut rc: RegistryCache, ids: IdCache) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Data, marrow.Net, marrow.Save } {
+    if cs.active_screen == 0u16 { return }
+    let host_id: u16 = host_screen_id_for(cs.active_screen)
+    if !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != host_id.to_u32() {
+        return
+    }
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    if vw <= 0.0f32 || vh <= 0.0f32 { return }
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    let btns: u32 = marrow.Input.mouse_buttons()
+    let mmb: bool = (btns & 4u32) != 0u32 && (cs.prev_mouse_btns & 4u32) == 0u32
+    cs.prev_mouse_btns = btns
+    let shift: bool = (marrow.Input.mods_mask() & marrow.MOD_SHIFT) != 0u8
+
+    cs.text_focused = false
+    cs.hover_cfg = HoverTarget { kind: 0u8, idx: 0u8 }
+
+    // Flat modal dim backdrop (captures clicks so nothing leaks into the 3D world).
+    fill_rect(marrow.rect(0.0f32, 0.0f32, vw, vh), COL_BACKDROP)
+    marrow.Ui.capture_mouse()
+
+    let tip: TipBox = tip_empty()
+    let sc: u16 = cs.active_screen
+    if sc == SCREEN_ROUTER {
+        draw_router_screen(mut cs, mut rc, ids, vw, vh, mx, my, mmb, shift, mut tip)
+    } else if sc == SCREEN_MODULE {
+        draw_module_screen(mut cs, mut rc, ids, vw, vh, mx, my, mmb, shift, mut tip)
+    } else if sc == SCREEN_BULK_FILTER {
+        draw_bulk_filter_screen(mut cs, mut rc, ids, vw, vh, mx, my, mmb, shift, mut tip)
+    } else if sc == SCREEN_MOD_FILTER {
+        draw_mod_filter_screen(mut cs, mut rc, ids, vw, vh, mx, my, mmb, shift, mut tip)
+    } else if sc == SCREEN_TAG_FILTER {
+        draw_tag_filter_screen(mut cs, mut rc, ids, vw, vh, mx, my, mmb, shift, mut tip)
+    } else if sc == SCREEN_REGEX_FILTER {
+        draw_regex_filter_screen(mut cs, vw, vh, mut tip)
+    } else if sc == SCREEN_INSPECTION_FILTER {
+        draw_inspection_filter_screen(mut cs, vw, vh, mut tip)
+    } else if sc == SCREEN_SYNC_UPGRADE {
+        draw_sync_screen(mut cs, vw, vh, mut tip)
+    } else if sc == SCREEN_CONFIG {
+        draw_config_screen(mut cs, vw, vh)
+    }
+
+    // Carried item on `.Drag` layer + screen menu metadata.
+    let civ: marrow.ItemView = if sc != SCREEN_CONFIG && !cs.snap.carried.is_empty() {
+        make_item_view(mut rc, ids, mut cs.snap.carried)
+    } else {
+        marrow.item_view_empty()
+    }
+    marrow.Ui.set_screen_menu_meta(0u32, civ)
+    if sc != SCREEN_CONFIG && !cs.snap.carried.is_empty() {
+        marrow.Ui.push_layer(.Drag)
+        let civ2: marrow.ItemView = make_item_view(mut rc, ids, mut cs.snap.carried)
+        marrow.Ui.item("mr.carried", civ2, marrow.rect(kit_vanilla.snap_px(mx - 8.0f32), kit_vanilla.snap_px(my - 8.0f32), 16.0f32, 16.0f32))
+        marrow.Ui.pop_layer()
+    }
+
+    // Tooltip on `.Tooltip` layer (renders cleanly above `MarrowScreen`).
+    if !tip.title.is_empty() && cs.snap.carried.is_empty() {
+        marrow.Ui.push_layer(.Tooltip)
+        kit_vanilla.mc_tooltip_sdk("mr.tip", tip.title, tip.lines.view_of())
+        marrow.Ui.pop_layer()
+    }
+}
+
+/// Builds `(text, rgba)` tooltip lines for any Modular Routers item (used by `HOOK_ITEM_TOOLTIP` and in-GUI tooltips).
+pub fn build_mr_tooltip_lines(
+    ids: IdCache,
+    cfg: MrConfig,
+    item_hash: u64,
+    mcp1: [u8],
+    shift_down: bool,
+    info_down: bool,
+) -> Vec<(str, u32)> needs { marrow.WorldRead, marrow.Assets } {
+    let out: Vec<(str, u32)> = Vec.new<(str, u32)>()
+    if item_hash == ids.router {
+        if read_router_from_mcp1(mcp1) is .Some(sd) {
+            let mc: u64 = 0u64
+            let i: u64 = 0u64
+            while i < sd.modules.len() { if !sd.modules[i].is_empty() { mc += 1u64 }; i += 1u64 }
+            let uc: u64 = 0u64
+            let j: u64 = 0u64
+            while j < sd.upgrades.len() { if !sd.upgrades[j].is_empty() { uc += sd.upgrades[j].count.to_u64() }; j += 1u64 }
+            if mc > 0u64 { out.push(("Modules: ${mc}", COL_AQUA)) }
+            if uc > 0u64 { out.push(("Upgrades: ${uc}", COL_AQUA)) }
+            if !sd.buffer.is_empty() {
+                let bn: str = item_display_name(ids, sd.buffer.item_hash, 0u32)
+                out.push(("Buffer: ${sd.buffer.count}x ${bn}", COL_YELLOW))
+            }
+            if sd.energy > 0i64 { out.push(("Energy: ${fmt_commas(sd.energy)} FE", COL_RED)) }
+            if sd.redstone != .Always { out.push((rs_desc(sd.redstone), COL_GRAY)) }
+            if sd.eco_mode { out.push(("Eco Mode: ON", COL_GREEN)) }
+        }
+        return out
+    }
+    if ids.module_of(item_hash) is .Some(mk) {
+        if info_down {
+            let ukey: str = "modularrouters.itemText.usage.item.${module_path(mk)}"
+            let ut: str = loc_or(ukey, "")
+            if !ut.is_empty() { out.push((ut, COL_GRAY)) }
+            return out
+        }
+        if !cfg.always_show_settings && !shift_down {
+            out.push(("Hold Shift for settings", COL_DARK_GRAY))
+            return out
+        }
+        let md: ModuleData = read_module_from_mcp1(mcp1)
+        let p: ModuleParams = md.params
+        if module_is_directional(mk) {
+            out.push(("Direction: ${pretty_path(rel_dir_name(p.facing))}", COL_YELLOW))
+        }
+        let fn_cnt: u64 = filter_non_empty_count(md)
+        let mode_s: str = if p.flags.white_list { "Whitelist" } else { "Blacklist" }
+        out.push(("Filter: ${mode_s} (${fn_cnt} items)", COL_AQUA))
+        if module_is_ranged(mk) {
+            let (br, mr): (i32, i32) = cfg.module_range(mk)
+            let cr: i32 = md.effective_range(ids, cfg, mk)
+            out.push(("Range: ${cr} (base ${br}, max ${mr})", COL_YELLOW))
+        }
+        if p.termination != .None {
+            out.push(("Terminate: ${pretty_path(term_name(p.termination))}", COL_GOLD))
+        }
+        if module_is_pickaxe_user(mk) {
+            let ph: u64 = if md.pickaxe.is_empty() { ids.stone_pickaxe } else { md.pickaxe.item_hash }
+            out.push(("Pickaxe: ${item_display_name(ids, ph, 0u32)}", COL_AQUA))
+        }
+        if module_is_targeted(mk) {
+            let mt: u64 = module_max_targets(mk)
+            if md.targets.is_empty() {
+                out.push(("Target: none (sneak-RMB block)", COL_GRAY))
+            } else {
+                out.push(("Targets (${md.targets.len()}/${mt}):", COL_YELLOW))
+                let ti: u64 = 0u64
+                while ti < md.targets.len() && ti < 4u64 {
+                    let tp: DimPos = md.targets[ti].pos
+                    out.push(("  (${tp.x}, ${tp.y}, ${tp.z}) ${dir_name(md.targets[ti].face)}", COL_AQUA))
+                    ti += 1u64
+                }
+            }
+        }
+        if mk == .Player {
+            let onm: str = if uuid_is_set(md.owner.uuid) { md.owner.name.clone() } else { "-" }
+            out.push(("Owner: ${onm}", COL_AQUA))
+            let ds: str = if p.player_dir == .ToRouter { "Pull" } else { "Push" }
+            out.push(("${ds} · ${pretty_path(player_sect_name(p.player_section))}", COL_YELLOW))
+        } else if mk == .Distributor {
+            let ds: str = if p.dist_dir == .ToRouter { "Pull" } else { "Push" }
+            out.push(("${ds} · ${pretty_path(dist_strat_name(p.dist_strategy))}", COL_YELLOW))
+        } else if mk == .EnergyDistributor {
+            out.push((if p.dist_dir == .ToRouter { "Mode: Pull FE" } else { "Mode: Push FE" }, COL_YELLOW))
+        } else if mk == .Detector {
+            let st: str = if p.det_strong { "Strong" } else { "Weak" }
+            out.push(("Signal: ${p.det_level} (${st})", COL_YELLOW))
+        } else if mk == .Flinger {
+            out.push(("Spd ${fmt_f32_1(p.flinger_speed)} · Pit ${fmt_f32_1(p.flinger_pitch)} · Yaw ${fmt_f32_1(p.flinger_yaw)}", COL_YELLOW))
+        } else if mk == .Fluid1 || mk == .Fluid2 {
+            let ds: str = if p.fluid_dir == .ToRouter { "Pull" } else { "Push" }
+            let mx: i32 = if p.fluid_max_xfer <= 0i32 { 1000i32 } else { p.fluid_max_xfer }
+            out.push(("${ds} · max ${mx} mB", COL_YELLOW))
+        }
+        let ai: u64 = 0u64
+        while ai < md.augments.len() {
+            if !md.augments[ai].is_empty() {
+                let an: str = item_display_name(ids, md.augments[ai].item_hash, 0u32)
+                out.push(("+ ${md.augments[ai].count}x ${an}", COL_GREEN))
+            }
+            ai += 1u64
+        }
+        let cost: i32 = cfg.module_energy_cost(mk, p.act_action == .AttackEntity)
+        if cost > 0i32 { out.push(("Energy cost: ${cost} FE", COL_RED)) }
+        return out
+    }
+    if ids.upgrade_of(item_hash) is .Some(uk) {
+        let ud: UpgradeData = read_upgrade_from_mcp1(mcp1)
+        match uk {
+            .Camouflage => {
+                if ud.camo_state.is_empty() { out.push(("Right-click a block to copy", COL_GRAY)) }
+                else { out.push(("Camo: ${pretty_path(ud.camo_state)}", COL_AQUA)) }
+            },
+            .Sync => out.push(("Tuning: ${ud.sync_tuning % cfg.base_tick_rate}", COL_AQUA)),
+            .Security => {
+                let onm: str = if uuid_is_set(ud.owner.uuid) { ud.owner.name.clone() } else { "-" }
+                out.push(("Owner: ${onm}", COL_AQUA))
+                if !ud.trusted.is_empty() {
+                    out.push(("Trusted (${ud.trusted.len()}/${MAX_SECURITY_PLAYERS}):", COL_YELLOW))
+                    let i: u64 = 0u64
+                    while i < ud.trusted.len() { out.push(("  ${ud.trusted[i].name}", COL_YELLOW)); i += 1u64 }
+                }
+            },
+            .Speed => out.push(("-${cfg.ticks_per_upgrade}t/upgrade (min ${cfg.hard_min_tick_rate}t, max 9)", COL_GRAY)),
+            .Stack => out.push(("Doubles items/op (max 6 = 64)", COL_GRAY)),
+            .Fluid => out.push(("+${cfg.mb_per_fluid_upgrade} mB/t (max ${cfg.fluid_max_rate} mB/t)", COL_GRAY)),
+            .Energy => out.push(("+${fmt_commas(cfg.fe_per_energy_upgrade.to_i64())} FE, +${fmt_commas(cfg.fe_xfer_per_energy_upgrade.to_i64())} FE/t", COL_GRAY)),
+            .Muffler => out.push(("1: Sound · 2: Particles · 3: Active glow", COL_GRAY)),
+            .Blast => out.push(("Explosion-proof router (pending core)", COL_GRAY)),
+        }
+        return out
+    }
+    if ids.filter_of(item_hash) is .Some(fk) {
+        let fd: SmartFilterData = read_filter_from_mcp1(mcp1, fk)
+        out.push(("Entries: ${fd.entry_count(fk)}", COL_YELLOW))
+        if fk == .Mod || fk == .Regex || fk == .Tag {
+            let i: u64 = 0u64
+            while i < fd.strings.len() {
+                let lbl: str = if fk == .Regex { "  /${fd.strings[i]}/" } else if fk == .Tag { "  #${fd.strings[i]}" } else { "  ${fd.strings[i]}" }
+                out.push((lbl, COL_AQUA))
+                i += 1u64
+            }
+        } else if fk == .Inspection && !fd.rules.is_empty() {
+            out.push((if fd.match_all { "Match ALL:" } else { "Match ANY:" }, COL_YELLOW))
+            let i: u64 = 0u64
+            while i < fd.rules.len() {
+                let r: InspectRule = fd.rules[i]
+                out.push(("  ${insp_subj_label(r.subject)} ${insp_op_symbol(r.op)} ${r.target}${insp_subj_suffix(r.subject)}", COL_AQUA))
+                i += 1u64
+            }
+        }
+        return out
+    }
+    if item_hash == ids.override_card {
+        out.push(("Bypasses Security Upgrades while held", COL_GOLD))
+    }
+    out
+}

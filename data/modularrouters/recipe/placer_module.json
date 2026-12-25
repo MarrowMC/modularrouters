@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:blank_module",
+    "minecraft:dispenser",
+    "minecraft:dirt"
+  ],
+  "result": {
+    "id": "modularrouters:placer_module"
+  }
+}

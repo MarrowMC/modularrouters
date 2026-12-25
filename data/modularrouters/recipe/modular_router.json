@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "minecraft:iron_bars",
+    "I": "#c:ingots/iron",
+    "M": "modularrouters:blank_module"
+  },
+  "pattern": [
+    "IBI",
+    "BMB",
+    "IBI"
+  ],
+  "result": {
+    "count": 4,
+    "id": "modularrouters:modular_router"
+  }
+}

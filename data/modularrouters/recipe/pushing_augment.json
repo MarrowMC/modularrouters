@@ -1,0 +1,13 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "M": "modularrouters:augment_core",
+    "P": "minecraft:piston"
+  },
+  "pattern": [
+    "PMP"
+  ],
+  "result": {
+    "id": "modularrouters:pushing_augment"
+  }
+}

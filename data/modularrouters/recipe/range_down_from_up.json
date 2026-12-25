@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:range_up_augment"
+  ],
+  "result": {
+    "id": "modularrouters:range_down_augment"
+  }
+}

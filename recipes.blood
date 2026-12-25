@@ -1,0 +1,140 @@
+namespace modularrouters
+
+// Clean-room `marrow:custom_crafting` evaluators for:
+// 1. `modularrouters:breaker_module` (blank_module + undamaged #minecraft:pickaxes, copies pickaxe + MCP1)
+// 2. `modularrouters:extruder_module_1` (blank_module + placer_module + breaker_module, inherits pickaxe)
+// 3. `modularrouters:reset_module` (single module -> clean module, preserves pickaxe, stages augment refund)
+//
+// Note: upstream `ModCraftingHelper.java` (GPLv3 header) was strictly quarantined
+// and never read; all ingredient matching below is written from scratch.
+
+/// Evaluates an active `marrow:custom_crafting` `CraftInput` and returns the
+/// assembled `SavedStack` (or `.None` when not matched).
+pub fn eval_custom_recipe(
+    ids: IdCache,
+    recipe_hash: u64,
+    slots: [marrow.StackHandle],
+) -> Option<SavedStack> needs { marrow.WorldRead, marrow.Data } {
+    if recipe_hash == ids.rec_breaker {
+        return eval_breaker_recipe(ids, slots)
+    }
+    if recipe_hash == ids.rec_extruder1 {
+        return eval_extruder1_recipe(ids, slots)
+    }
+    if recipe_hash == ids.rec_reset {
+        return eval_reset_recipe(ids, slots)
+    }
+    .None
+}
+
+priv fn is_undamaged_pickaxe(ids: IdCache, sh: marrow.StackHandle) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if marrow.stack_handle_is_empty(sh) { return false }
+    if !marrow.Data.tag_has(ids.tag_pickaxes, resource.key_from_bits(sh.key.bits)) {
+        return false
+    }
+    let mid: u32 = stack_meta_id(sh)
+    if marrow.WorldRead.item_details_for(sh.key.bits, mid) is .Some(det) {
+        return det.damage == 0u32
+    }
+    true
+}
+
+priv fn eval_breaker_recipe(ids: IdCache, slots: [marrow.StackHandle]) -> Option<SavedStack> needs { marrow.WorldRead, marrow.Data } {
+    let has_blank: bool = false
+    let has_pick: bool = false
+    let pick: SavedStack = SavedStack.empty()
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let sh: marrow.StackHandle = slots[i]
+        if !marrow.stack_handle_is_empty(sh) {
+            if !has_blank && sh.key.bits == ids.blank_module {
+                has_blank = true
+            } else if !has_pick && is_undamaged_pickaxe(ids, sh) {
+                has_pick = true
+                pick = saved_from_live(sh).with_count(1i32)
+            } else {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    if !has_blank || !has_pick { return .None }
+    let out: SavedStack = SavedStack.plain(ids.modules[module_to_u8(.Breaker).to_u64()], 1i32)
+    let md: ModuleData = ModuleData.default()
+    md.pickaxe = pick
+    if !write_module_to_saved(mut out, md) { return .None }
+    .Some(move out)
+}
+
+priv fn eval_extruder1_recipe(ids: IdCache, slots: [marrow.StackHandle]) -> Option<SavedStack> needs { marrow.WorldRead } {
+    let has_blank: bool = false
+    let has_placer: bool = false
+    let has_breaker: bool = false
+    let breaker_h: u64 = ids.modules[module_to_u8(.Breaker).to_u64()]
+    let placer_h: u64 = ids.modules[module_to_u8(.Placer).to_u64()]
+    let pick: SavedStack = SavedStack.empty()
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let sh: marrow.StackHandle = slots[i]
+        if !marrow.stack_handle_is_empty(sh) {
+            if !has_blank && sh.key.bits == ids.blank_module {
+                has_blank = true
+            } else if !has_placer && sh.key.bits == placer_h {
+                has_placer = true
+            } else if !has_breaker && sh.key.bits == breaker_h {
+                has_breaker = true
+                let bs: SavedStack = saved_from_live(sh)
+                let bmd: ModuleData = read_module_from_mcp1(bs.mcp1.view_of())
+                if !bmd.pickaxe.is_empty() {
+                    pick = bmd.pickaxe.with_count(1i32)
+                } else {
+                    pick = SavedStack.plain(ids.stone_pickaxe, 1i32)
+                }
+            } else {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    if !has_blank || !has_placer || !has_breaker { return .None }
+    let out: SavedStack = SavedStack.plain(ids.modules[module_to_u8(.Extruder1).to_u64()], 1i32)
+    let md: ModuleData = ModuleData.default()
+    md.pickaxe = pick
+    if !write_module_to_saved(mut out, md) { return .None }
+    .Some(move out)
+}
+
+priv fn eval_reset_recipe(ids: IdCache, slots: [marrow.StackHandle]) -> Option<SavedStack> needs { marrow.WorldRead } {
+    let found: bool = false
+    let src_sh: marrow.StackHandle = marrow.stack_handle_empty()
+    let src_kind: ModuleKind = .Sender1
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let sh: marrow.StackHandle = slots[i]
+        if !marrow.stack_handle_is_empty(sh) {
+            if found { return .None }
+            let .Some(mk) = ids.module_of(sh.key.bits) else { return .None }
+            found = true
+            src_sh = sh
+            src_kind = mk
+        }
+        i += 1u64
+    }
+    if !found { return .None }
+    let src: SavedStack = saved_from_live(src_sh)
+    let old_md: ModuleData = read_module_from_mcp1(src.mcp1.view_of())
+    let out: SavedStack = SavedStack.plain(src.item_hash, 1i32)
+    if module_is_pickaxe_user(src_kind) && !old_md.pickaxe.is_empty() {
+        let fresh: ModuleData = ModuleData.default()
+        fresh.pickaxe = old_md.pickaxe.with_count(1i32)
+        if !write_module_to_saved(mut out, fresh) { return .None }
+    }
+    if !all_stacks_empty(old_md.augments) {
+        let ref_bytes: Vec<u8> = encode_reset_refund(old_md.augments)
+        let .Some(nb) = mcp1_set_key(out.mcp1.view_of(), COMP_KEY_RESET_REFUND, .Some(ref_bytes.view_of())) else {
+            return .None
+        }
+        out.mcp1 = nb
+    }
+    .Some(move out)
+}

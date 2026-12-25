@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:blank_upgrade",
+    "#minecraft:stone_bricks",
+    "#c:bricks"
+  ],
+  "result": {
+    "id": "modularrouters:stack_upgrade"
+  }
+}

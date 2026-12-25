@@ -1,0 +1,1733 @@
+namespace modularrouters
+
+// Declarative MCNT content definitions, canonical identifiers, enums, direction
+// math, item-kind tables, and cached xxh64 hashes for the unofficial Marrow port
+// of Modular Routers (desht/ModularRouters, MC26.4-master, 26.4.1.1).
+
+/// Canonical mod ID and Minecraft resource namespace.
+pub const MOD_ID: str = "modularrouters"
+
+/// Creative tab registry path (`modularrouters:default`).
+pub const TAB_PATH: str = "default"
+
+/// Creative tab title translation key.
+pub const TAB_TITLE_KEY: str = "itemGroup.modularrouters"
+
+/// Modular Router block and block-item path.
+pub const BLK_ROUTER: str = "modular_router"
+
+/// Template Frame block path (no block item; extruded by Extruder Mk2).
+pub const BLK_TEMPLATE_FRAME: str = "template_frame"
+
+/// Custom boolean `BlockState` property on `modular_router` (`can_emit`).
+pub const PROP_CAN_EMIT: str = "can_emit"
+
+/// Sound event paths.
+pub const SND_ERROR: str = "error"
+/// Sound event path for confirmation bleep.
+pub const SND_SUCCESS: str = "success"
+/// Sound event path for Flinger Module launch thud.
+pub const SND_THUD: str = "thud"
+
+/// Keybind category ID (localized via `key.category.modularrouters.gui`).
+pub const KEYBIND_CATEGORY: str = "modularrouters:gui"
+/// Keybind path to configure hovered module/filter/sync upgrade in-place (default `C`).
+pub const KB_CONFIGURE: str = "configure"
+/// Keybind path to show extra module/item tooltip usage info (default `C`).
+pub const KB_MODULE_INFO: str = "module_info"
+/// Default GLFW key code for `C`.
+pub const KEY_DEFAULT_C: u16 = 67u16
+
+/// Canonical `MCP1` component key for serialized `ModuleData`.
+pub const COMP_KEY_MODULE: str = "modularrouters:module"
+/// Canonical `MCP1` component key for serialized `SmartFilterData`.
+pub const COMP_KEY_FILTER: str = "modularrouters:filter"
+/// Canonical `MCP1` component key for serialized `UpgradeData`.
+pub const COMP_KEY_UPGRADE: str = "modularrouters:upgrade"
+/// Canonical `MCP1` component key for serialized `SavedRouterData` on a dropped router item.
+pub const COMP_KEY_ROUTER: str = "modularrouters:router"
+/// Transient `MCP1` component key carrying augments to refund when `reset_module` is taken.
+pub const COMP_KEY_RESET_REFUND: str = "modularrouters:reset_refund"
+
+/// Number of module slots in a Modular Router.
+pub const N_MODULE_SLOTS: u64 = 9u64
+/// Number of upgrade slots in a Modular Router.
+pub const N_UPGRADE_SLOTS: u64 = 5u64
+/// Number of ghost filter slots in a module.
+pub const N_FILTER_SLOTS: u64 = 9u64
+/// Number of real augment slots in a module.
+pub const N_AUGMENT_SLOTS: u64 = 4u64
+/// Number of ghost template slots in an Extruder Module Mk2.
+pub const N_TEMPLATE_SLOTS: u64 = 9u64
+/// Number of ghost filter slots in a Bulk Item Filter.
+pub const N_BULK_FILTER_SLOTS: u64 = 54u64
+/// Maximum entries in a Mod, Regex, Tag, or Inspection smart filter.
+pub const MAX_SMART_FILTER_ENTRIES: u64 = 6u64
+/// Maximum trusted players on a Security Upgrade (excluding owner).
+pub const MAX_SECURITY_PLAYERS: u64 = 6u64
+/// Maximum targets on a multi-target module (Distributor / Energy Distributor).
+pub const MAX_MODULE_TARGETS: u64 = 8u64
+/// Pickup delay ticks added per Pickup Delay Augment.
+pub const PICKUP_DELAY_TICKS_PER_AUGMENT: i32 = 10i32
+/// Standard vanilla bucket volume in millibuckets.
+pub const BUCKET_VOLUME: i64 = 1000i64
+/// Maximum squared reach distance for an open Router GUI (`8.0^2`).
+pub const ROUTER_REACH_SQ: f64 = 64.0f64
+/// Maximum squared distance for highlighting camouflaged routers (`16.0^2`).
+pub const CAMO_HIGHLIGHT_DIST_SQ: f64 = 256.0f64
+/// Player main + hotbar inventory slot count (`0..36`).
+pub const PLAYER_MAIN_SLOTS: u16 = 36u16
+/// Player armor slot start (`36=feet, 37=legs, 38=chest, 39=head`).
+pub const PLAYER_ARMOR_START: u16 = 36u16
+/// Player offhand slot index.
+pub const PLAYER_OFFHAND_SLOT: u16 = 40u16
+
+/// Flinger minimum launch speed.
+pub const FLINGER_MIN_SPEED: f32 = 0.0f32
+/// Flinger maximum launch speed.
+pub const FLINGER_MAX_SPEED: f32 = 20.0f32
+/// Flinger minimum pitch offset (degrees).
+pub const FLINGER_MIN_PITCH: f32 = -90.0f32
+/// Flinger maximum pitch offset (degrees).
+pub const FLINGER_MAX_PITCH: f32 = 90.0f32
+/// Flinger minimum yaw offset (degrees).
+pub const FLINGER_MIN_YAW: f32 = -60.0f32
+/// Flinger maximum yaw offset (degrees).
+pub const FLINGER_MAX_YAW: f32 = 60.0f32
+
+/// Extruder base entity push speed (blocks/tick).
+pub const EXTRUDER_BASE_PUSH: f32 = 0.55f32
+/// Extruder additional entity push speed per Pushing Augment.
+pub const EXTRUDER_AUGMENT_PUSH: f32 = 0.15f32
+
+/// Local screen ID: Modular Router.
+pub const SCREEN_ROUTER: u16 = 0x4D51u16
+/// Local screen ID: Module (all 22 variants).
+pub const SCREEN_MODULE: u16 = 0x4D52u16
+/// Local screen ID: Bulk Item Filter.
+pub const SCREEN_BULK_FILTER: u16 = 0x4D53u16
+/// Local screen ID: Mod Filter.
+pub const SCREEN_MOD_FILTER: u16 = 0x4D54u16
+/// Local screen ID: Tag Filter.
+pub const SCREEN_TAG_FILTER: u16 = 0x4D55u16
+/// Local screen ID: Regex Filter.
+pub const SCREEN_REGEX_FILTER: u16 = 0x4D56u16
+/// Local screen ID: Inspection Filter.
+pub const SCREEN_INSPECTION_FILTER: u16 = 0x4D57u16
+/// Local screen ID: Sync Upgrade.
+pub const SCREEN_SYNC_UPGRADE: u16 = 0x4D58u16
+/// Local screen ID: Mod Configuration (`OPEN_CONFIG`).
+pub const SCREEN_CONFIG: u16 = 0x4D59u16
+
+/// Canonical face index: Down (`-Y`).
+pub const DIR_DOWN: u8 = 0u8
+/// Canonical face index: Up (`+Y`).
+pub const DIR_UP: u8 = 1u8
+/// Canonical face index: North (`-Z`).
+pub const DIR_NORTH: u8 = 2u8
+/// Canonical face index: South (`+Z`).
+pub const DIR_SOUTH: u8 = 3u8
+/// Canonical face index: West (`-X`).
+pub const DIR_WEST: u8 = 4u8
+/// Canonical face index: East (`+X`).
+pub const DIR_EAST: u8 = 5u8
+
+/// Returns the canonical `xxh64("ns:path", 0)` hash for a full resource ID.
+pub fn id_hash_str(full: str) -> u64 {
+    prim.id_hash_full(full)
+}
+
+/// Returns the canonical `xxh64("modularrouters:<path>", 0)` hash.
+pub fn mr_hash(path: str) -> u64 {
+    content.id_hash(MOD_ID, path)
+}
+
+/// Clamps an `i32` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps an `i64` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps a finite `f32` into `[lo, hi]`, returning `fallback` for `NaN` or infinity.
+@budget(max_heap_allocs: 0)
+pub fn clamp_f32_finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if !(v == v) { return fallback }
+    if v < -1.0e30f32 || v > 1.0e30f32 { return fallback }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Returns `true` when `v` is finite (not `NaN` and not `+/-Inf`).
+@budget(max_heap_allocs: 0)
+pub fn is_finite_f32(v: f32) -> bool {
+    v == v && v >= -3.4e38f32 && v <= 3.4e38f32
+}
+
+/// Dimension-qualified integer block coordinate.
+@derive(Copy, Eq, Hash)
+pub struct DimPos {
+    /// Dimension numeric ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+}
+
+/// Constructs a `DimPos`.
+@budget(max_heap_allocs: 0)
+pub fn dpos(dim: i32, x: i32, y: i32, z: i32) -> DimPos {
+    DimPos { dim: dim, x: x, y: y, z: z }
+}
+
+/// Offsets `p` by `dist` blocks along canonical face `dir` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn dpos_step(p: DimPos, dir: u8, dist: i32) -> DimPos {
+    let (dx, dy, dz): (i32, i32, i32) = dir_step(dir)
+    DimPos { dim: p.dim, x: p.x + dx * dist, y: p.y + dy * dist, z: p.z + dz * dist }
+}
+
+/// Squared Euclidean distance between two `DimPos` (ignores `dim`).
+@budget(max_heap_allocs: 0)
+pub fn dpos_dist_sq(a: DimPos, b: DimPos) -> i64 {
+    let dx: i64 = a.x.to_i64() - b.x.to_i64()
+    let dy: i64 = a.y.to_i64() - b.y.to_i64()
+    let dz: i64 = a.z.to_i64() - b.z.to_i64()
+    dx * dx + dy * dy + dz * dz
+}
+
+/// 128-bit player UUID stored as `(hi, lo)`.
+@derive(Copy, Eq, Hash)
+pub struct Uuid128 {
+    /// Most significant 64 bits.
+    pub hi: u64
+    /// Least significant 64 bits.
+    pub lo: u64
+}
+
+/// Nil UUID (`0, 0`).
+pub const UUID_NIL: Uuid128 = Uuid128 { hi: 0u64, lo: 0u64 }
+
+/// Returns `true` when `u` is non-nil.
+@budget(max_heap_allocs: 0)
+pub fn uuid_is_set(u: Uuid128) -> bool {
+    u.hi != 0u64 || u.lo != 0u64
+}
+
+/// Returns `(dx, dy, dz)` unit step for canonical face `dir` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn dir_step(dir: u8) -> (i32, i32, i32) {
+    match dir {
+        0u8 => (0i32, -1i32, 0i32),
+        1u8 => (0i32, 1i32, 0i32),
+        2u8 => (0i32, 0i32, -1i32),
+        3u8 => (0i32, 0i32, 1i32),
+        4u8 => (-1i32, 0i32, 0i32),
+        5u8 => (1i32, 0i32, 0i32),
+        _ => (0i32, 0i32, 0i32),
+    }
+}
+
+/// Returns the opposite canonical face (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn dir_opposite(dir: u8) -> u8 {
+    match dir {
+        0u8 => 1u8,
+        1u8 => 0u8,
+        2u8 => 3u8,
+        3u8 => 2u8,
+        4u8 => 5u8,
+        5u8 => 4u8,
+        _ => dir,
+    }
+}
+
+/// Rotates a horizontal face 90 degrees clockwise when viewed from above (`N->E->S->W`).
+@budget(max_heap_allocs: 0)
+pub fn dir_cw(dir: u8) -> u8 {
+    match dir {
+        2u8 => 5u8,
+        5u8 => 3u8,
+        3u8 => 4u8,
+        4u8 => 2u8,
+        _ => dir,
+    }
+}
+
+/// Rotates a horizontal face 90 degrees counter-clockwise when viewed from above (`N->W->S->E`).
+@budget(max_heap_allocs: 0)
+pub fn dir_ccw(dir: u8) -> u8 {
+    match dir {
+        2u8 => 4u8,
+        4u8 => 3u8,
+        3u8 => 5u8,
+        5u8 => 2u8,
+        _ => dir,
+    }
+}
+
+/// Returns lowercase vanilla name of canonical face `dir`.
+@budget(max_heap_allocs: 0)
+pub fn dir_name(dir: u8) -> str {
+    match dir {
+        0u8 => "down",
+        1u8 => "up",
+        2u8 => "north",
+        3u8 => "south",
+        4u8 => "west",
+        5u8 => "east",
+        _ => "north",
+    }
+}
+
+/// Returns short 1-letter label of canonical face `dir`.
+@budget(max_heap_allocs: 0)
+pub fn dir_short(dir: u8) -> str {
+    match dir {
+        0u8 => "D",
+        1u8 => "U",
+        2u8 => "N",
+        3u8 => "S",
+        4u8 => "W",
+        5u8 => "E",
+        _ => "-",
+    }
+}
+
+/// Parses a lowercase horizontal/6-way direction name into `0..=5` (defaults to `DIR_NORTH`).
+@budget(max_heap_allocs: 0)
+pub fn dir_from_name(s: str) -> u8 {
+    if s == "down" { return DIR_DOWN }
+    if s == "up" { return DIR_UP }
+    if s == "north" { return DIR_NORTH }
+    if s == "south" { return DIR_SOUTH }
+    if s == "west" { return DIR_WEST }
+    if s == "east" { return DIR_EAST }
+    DIR_NORTH
+}
+
+/// Direction relative to a Modular Router's horizontal facing (matches upstream `RelativeDirection`).
+@derive(Copy, Eq)
+pub enum RelativeDir {
+    /// No direction (or omnidirectional for Detector/Vacuum).
+    None
+    /// Down (`-Y`).
+    Down
+    /// Up (`+Y`).
+    Up
+    /// Left when looking at the router's front face (`facing.getClockWise()`).
+    Left
+    /// Right when looking at the router's front face (`facing.getCounterClockWise()`).
+    Right
+    /// Router's front face.
+    Front
+    /// Opposite the router's front face.
+    Back
+}
+
+/// Converts `RelativeDir` to its wire ordinal (`0..=6`).
+@budget(max_heap_allocs: 0)
+pub fn rel_dir_to_u8(d: RelativeDir) -> u8 {
+    match d {
+        .None => 0u8,
+        .Down => 1u8,
+        .Up => 2u8,
+        .Left => 3u8,
+        .Right => 4u8,
+        .Front => 5u8,
+        .Back => 6u8,
+    }
+}
+
+/// Converts a wire ordinal (`0..=6`) to `RelativeDir`.
+@budget(max_heap_allocs: 0)
+pub fn rel_dir_from_u8(v: u8) -> RelativeDir {
+    match v {
+        1u8 => .Down,
+        2u8 => .Up,
+        3u8 => .Left,
+        4u8 => .Right,
+        5u8 => .Front,
+        6u8 => .Back,
+        _ => .None,
+    }
+}
+
+/// Resolves `rel` against horizontal `router_facing` (matches upstream `RelativeDirection.toAbsolute`).
+@budget(max_heap_allocs: 0)
+pub fn rel_dir_to_abs(rel: RelativeDir, router_facing: u8) -> u8 {
+    let rf: u8 = if router_facing >= 2u8 && router_facing <= 5u8 { router_facing } else { DIR_NORTH }
+    match rel {
+        .Up => DIR_UP,
+        .Down => DIR_DOWN,
+        .Left => dir_cw(rf),
+        .Right => dir_ccw(rf),
+        .Back => dir_opposite(rf),
+        .Front => rf,
+        .None => rf,
+    }
+}
+
+/// Returns short ASCII/label string for `RelativeDir`.
+@budget(max_heap_allocs: 0)
+pub fn rel_dir_short(d: RelativeDir) -> str {
+    match d {
+        .None => "-",
+        .Down => "D",
+        .Up => "U",
+        .Left => "L",
+        .Right => "R",
+        .Front => "F",
+        .Back => "B",
+    }
+}
+
+/// Returns serialized lowercase name for `RelativeDir`.
+@budget(max_heap_allocs: 0)
+pub fn rel_dir_name(d: RelativeDir) -> str {
+    match d {
+        .None => "none",
+        .Down => "down",
+        .Up => "up",
+        .Left => "left",
+        .Right => "right",
+        .Front => "front",
+        .Back => "back",
+    }
+}
+
+/// Redstone execution behavior (matches upstream `RedstoneBehaviour`).
+@derive(Copy, Eq)
+pub enum RedstoneMode {
+    /// Always run regardless of redstone.
+    Always
+    /// Run when unpowered.
+    Low
+    /// Run when powered.
+    High
+    /// Never run.
+    Never
+    /// Run once on rising redstone edge.
+    Pulse
+}
+
+/// Converts `RedstoneMode` to wire byte (`0..=4`).
+@budget(max_heap_allocs: 0)
+pub fn rs_mode_to_u8(m: RedstoneMode) -> u8 {
+    match m { .Always => 0u8, .Low => 1u8, .High => 2u8, .Never => 3u8, .Pulse => 4u8 }
+}
+
+/// Converts wire byte to `RedstoneMode`.
+@budget(max_heap_allocs: 0)
+pub fn rs_mode_from_u8(v: u8) -> RedstoneMode {
+    match v { 1u8 => .Low, 2u8 => .High, 3u8 => .Never, 4u8 => .Pulse, _ => .Always }
+}
+
+/// Cycles `RedstoneMode` forward or backward.
+@budget(max_heap_allocs: 0)
+pub fn rs_mode_cycle(m: RedstoneMode, forward: bool) -> RedstoneMode {
+    let i: u8 = rs_mode_to_u8(m)
+    if forward { rs_mode_from_u8((i + 1u8) % 5u8) } else { rs_mode_from_u8((i + 4u8) % 5u8) }
+}
+
+/// Evaluates whether a router or module should run for `(powered, pulsed)`.
+@budget(max_heap_allocs: 0)
+pub fn rs_mode_should_run(m: RedstoneMode, powered: bool, pulsed: bool) -> bool {
+    match m {
+        .Always => true,
+        .Low => !powered,
+        .High => powered,
+        .Pulse => pulsed,
+        .Never => false,
+    }
+}
+
+/// Returns serialized name for `RedstoneMode`.
+@budget(max_heap_allocs: 0)
+pub fn rs_mode_name(m: RedstoneMode) -> str {
+    match m { .Always => "always", .Low => "low", .High => "high", .Never => "never", .Pulse => "pulse" }
+}
+
+/// Tri-state module execution termination (matches upstream `ModuleTermination`).
+@derive(Copy, Eq)
+pub enum Termination {
+    /// Continue executing remaining modules.
+    None
+    /// Stop executing remaining modules if this module did work.
+    Ran
+    /// Stop executing remaining modules if this module did not do work.
+    NotRan
+}
+
+/// Converts `Termination` to wire byte (`0..=2`).
+@budget(max_heap_allocs: 0)
+pub fn term_to_u8(t: Termination) -> u8 {
+    match t { .None => 0u8, .Ran => 1u8, .NotRan => 2u8 }
+}
+
+/// Converts wire byte to `Termination`.
+@budget(max_heap_allocs: 0)
+pub fn term_from_u8(v: u8) -> Termination {
+    match v { 1u8 => .Ran, 2u8 => .NotRan, _ => .None }
+}
+
+/// Returns serialized name for `Termination`.
+@budget(max_heap_allocs: 0)
+pub fn term_name(t: Termination) -> str {
+    match t { .None => "none", .Ran => "ran", .NotRan => "not_ran" }
+}
+
+/// Transfer direction between router and target.
+@derive(Copy, Eq)
+pub enum TransferDir {
+    /// Pull into the router (`to_router`).
+    ToRouter
+    /// Push out of the router (`from_router`).
+    FromRouter
+}
+
+/// Converts `TransferDir` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn xfer_dir_to_u8(d: TransferDir) -> u8 {
+    match d { .ToRouter => 0u8, .FromRouter => 1u8 }
+}
+
+/// Converts wire byte to `TransferDir`.
+@budget(max_heap_allocs: 0)
+pub fn xfer_dir_from_u8(v: u8) -> TransferDir {
+    if v == 1u8 { .FromRouter } else { .ToRouter }
+}
+
+/// Router buffer-item energy transfer direction (matches upstream `EnergyDirection`).
+@derive(Copy, Eq)
+pub enum EnergyDir {
+    /// Charge buffer item from router energy storage.
+    FromRouter
+    /// Drain buffer item into router energy storage.
+    ToRouter
+    /// Do not transfer energy to/from buffer item.
+    None
+}
+
+/// Converts `EnergyDir` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn energy_dir_to_u8(d: EnergyDir) -> u8 {
+    match d { .FromRouter => 0u8, .ToRouter => 1u8, .None => 2u8 }
+}
+
+/// Converts wire byte to `EnergyDir`.
+@budget(max_heap_allocs: 0)
+pub fn energy_dir_from_u8(v: u8) -> EnergyDir {
+    match v { 1u8 => .ToRouter, 2u8 => .None, _ => .FromRouter }
+}
+
+/// Distributor target selection strategy.
+@derive(Copy, Eq)
+pub enum DistStrategy {
+    /// Cycle targets in order.
+    RoundRobin
+    /// Pick a random target.
+    Random
+    /// Prefer closest valid target.
+    NearestFirst
+    /// Prefer furthest valid target.
+    FurthestFirst
+}
+
+/// Converts `DistStrategy` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn dist_strat_to_u8(s: DistStrategy) -> u8 {
+    match s { .RoundRobin => 0u8, .Random => 1u8, .NearestFirst => 2u8, .FurthestFirst => 3u8 }
+}
+
+/// Converts wire byte to `DistStrategy`.
+@budget(max_heap_allocs: 0)
+pub fn dist_strat_from_u8(v: u8) -> DistStrategy {
+    match v { 1u8 => .Random, 2u8 => .NearestFirst, 3u8 => .FurthestFirst, _ => .RoundRobin }
+}
+
+/// Returns serialized name for `DistStrategy`.
+@budget(max_heap_allocs: 0)
+pub fn dist_strat_name(s: DistStrategy) -> str {
+    match s { .RoundRobin => "round_robin", .Random => "random", .NearestFirst => "nearest_first", .FurthestFirst => "furthest_first" }
+}
+
+/// Activator Module action type.
+@derive(Copy, Eq)
+pub enum ActivatorAction {
+    /// Use item on block or in air.
+    ItemOrBlock
+    /// Right-click an entity with the held item.
+    UseItemOnEntity
+    /// Attack a living entity with the held item.
+    AttackEntity
+}
+
+/// Converts `ActivatorAction` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn act_action_to_u8(a: ActivatorAction) -> u8 {
+    match a { .ItemOrBlock => 0u8, .UseItemOnEntity => 1u8, .AttackEntity => 2u8 }
+}
+
+/// Converts wire byte to `ActivatorAction`.
+@budget(max_heap_allocs: 0)
+pub fn act_action_from_u8(v: u8) -> ActivatorAction {
+    match v { 1u8 => .UseItemOnEntity, 2u8 => .AttackEntity, _ => .ItemOrBlock }
+}
+
+/// Activator Module vertical look direction.
+@derive(Copy, Eq)
+pub enum LookDir {
+    /// Straight ahead (`0` deg).
+    Level
+    /// Upward (`-45` deg).
+    Above
+    /// Downward (`+45` deg).
+    Below
+}
+
+/// Converts `LookDir` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn look_dir_to_u8(d: LookDir) -> u8 {
+    match d { .Level => 0u8, .Above => 1u8, .Below => 2u8 }
+}
+
+/// Converts wire byte to `LookDir`.
+@budget(max_heap_allocs: 0)
+pub fn look_dir_from_u8(v: u8) -> LookDir {
+    match v { 1u8 => .Above, 2u8 => .Below, _ => .Level }
+}
+
+/// Activator Module entity selection mode.
+@derive(Copy, Eq)
+pub enum EntityMode {
+    /// Closest entity to the router.
+    Nearest
+    /// Uniformly random entity in box.
+    Random
+    /// Cycle through entities sorted by distance.
+    RoundRobin
+}
+
+/// Converts `EntityMode` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn ent_mode_to_u8(m: EntityMode) -> u8 {
+    match m { .Nearest => 0u8, .Random => 1u8, .RoundRobin => 2u8 }
+}
+
+/// Converts wire byte to `EntityMode`.
+@budget(max_heap_allocs: 0)
+pub fn ent_mode_from_u8(v: u8) -> EntityMode {
+    match v { 1u8 => .Random, 2u8 => .RoundRobin, _ => .Nearest }
+}
+
+/// Breaker Module filter match mode.
+@derive(Copy, Eq)
+pub enum BreakMatchType {
+    /// Match against rolled block drops.
+    Item
+    /// Match against the block itself.
+    Block
+}
+
+/// Player Module target inventory section.
+@derive(Copy, Eq)
+pub enum PlayerSection {
+    /// Main inventory including hotbar (`0..35`).
+    Main
+    /// Main inventory excluding hotbar (`9..35`).
+    MainNoHotbar
+    /// Armor slots (`36..39`).
+    Armor
+    /// Offhand slot (`40`).
+    Offhand
+    /// Ender Chest (`0..26`, pending `GAP-MR-02`).
+    Ender
+}
+
+/// Converts `PlayerSection` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn player_sect_to_u8(s: PlayerSection) -> u8 {
+    match s { .Main => 0u8, .MainNoHotbar => 1u8, .Armor => 2u8, .Offhand => 3u8, .Ender => 4u8 }
+}
+
+/// Converts wire byte to `PlayerSection`.
+@budget(max_heap_allocs: 0)
+pub fn player_sect_from_u8(v: u8) -> PlayerSection {
+    match v { 1u8 => .MainNoHotbar, 2u8 => .Armor, 3u8 => .Offhand, 4u8 => .Ender, _ => .Main }
+}
+
+/// Returns serialized name for `PlayerSection`.
+@budget(max_heap_allocs: 0)
+pub fn player_sect_name(s: PlayerSection) -> str {
+    match s { .Main => "main", .MainNoHotbar => "main_no_hotbar", .Armor => "armor", .Offhand => "offhand", .Ender => "ender" }
+}
+
+/// Vacuum Module XP collection output type (matches upstream `XPCollection.XPCollectionType`).
+@derive(Copy, Eq)
+pub enum XpType {
+    /// `actuallyadditions:item_solidified_experience` (solid, 8 XP/item).
+    Solidified
+    /// `minecraft:experience_bottle` (solid, 7 XP/item; always available).
+    BottleOEnchanting
+    /// `create:experience_nugget` (solid, 7 XP/item).
+    Nugget
+    /// `pneumaticcraft:memory_essence` (fluid, 20 mB/XP).
+    MemoryEssence
+    /// `cyclic:xpjuice` (fluid, 20 mB/XP).
+    CyclicXpJuice
+    /// `industrialforegoing:essence` (fluid, 20 mB/XP).
+    IfEssence
+    /// `sophisticatedcore:xp_still` (fluid, 9 mB/XP).
+    SophisticatedXp
+}
+
+/// Converts `XpType` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn xp_type_to_u8(t: XpType) -> u8 {
+    match t {
+        .Solidified => 0u8, .BottleOEnchanting => 1u8, .Nugget => 2u8,
+        .MemoryEssence => 3u8, .CyclicXpJuice => 4u8, .IfEssence => 5u8, .SophisticatedXp => 6u8,
+    }
+}
+
+/// Converts wire byte to `XpType`.
+@budget(max_heap_allocs: 0)
+pub fn xp_type_from_u8(v: u8) -> XpType {
+    match v {
+        0u8 => .Solidified, 2u8 => .Nugget, 3u8 => .MemoryEssence,
+        4u8 => .CyclicXpJuice, 5u8 => .IfEssence, 6u8 => .SophisticatedXp,
+        _ => .BottleOEnchanting,
+    }
+}
+
+/// Returns `true` when `t` outputs a solid item rather than a fluid.
+@budget(max_heap_allocs: 0)
+pub fn xp_type_is_solid(t: XpType) -> bool {
+    match t { .Solidified | .BottleOEnchanting | .Nugget => true, _ => false }
+}
+
+/// Returns XP points per item (solid) or mB per XP point (fluid).
+@budget(max_heap_allocs: 0)
+pub fn xp_type_ratio(t: XpType) -> i32 {
+    match t {
+        .Solidified => 8i32,
+        .BottleOEnchanting => 7i32,
+        .Nugget => 7i32,
+        .MemoryEssence | .CyclicXpJuice | .IfEssence => 20i32,
+        .SophisticatedXp => 9i32,
+    }
+}
+
+/// Returns the canonical registry ID string for `t`.
+@budget(max_heap_allocs: 0)
+pub fn xp_type_id(t: XpType) -> str {
+    match t {
+        .Solidified => "actuallyadditions:item_solidified_experience",
+        .BottleOEnchanting => "minecraft:experience_bottle",
+        .Nugget => "create:experience_nugget",
+        .MemoryEssence => "pneumaticcraft:memory_essence",
+        .CyclicXpJuice => "cyclic:xpjuice",
+        .IfEssence => "industrialforegoing:essence",
+        .SophisticatedXp => "sophisticatedcore:xp_still",
+    }
+}
+
+/// Inspection Filter subject (matches upstream `InspectionSubject`).
+@derive(Copy, Eq)
+pub enum InspectSubject {
+    /// No subject selected.
+    None
+    /// Remaining durability percentage (`0..100`).
+    Durability
+    /// Stored fluid percentage (`0..100`).
+    Fluid
+    /// Stored energy percentage (`0..100`).
+    Energy
+    /// Highest enchantment level.
+    Enchant
+    /// Food nutrition value.
+    Food
+}
+
+/// Converts `InspectSubject` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn insp_subj_to_u8(s: InspectSubject) -> u8 {
+    match s { .None => 0u8, .Durability => 1u8, .Fluid => 2u8, .Energy => 3u8, .Enchant => 4u8, .Food => 5u8 }
+}
+
+/// Converts wire byte to `InspectSubject`.
+@budget(max_heap_allocs: 0)
+pub fn insp_subj_from_u8(v: u8) -> InspectSubject {
+    match v { 1u8 => .Durability, 2u8 => .Fluid, 3u8 => .Energy, 4u8 => .Enchant, 5u8 => .Food, _ => .None }
+}
+
+/// Returns display label for `InspectSubject`.
+@budget(max_heap_allocs: 0)
+pub fn insp_subj_label(s: InspectSubject) -> str {
+    match s { .None => "None", .Durability => "Durability", .Fluid => "Fluid", .Energy => "Energy", .Enchant => "Enchant", .Food => "Food" }
+}
+
+/// Returns unit suffix (`"%"` or `""`) for `InspectSubject`.
+@budget(max_heap_allocs: 0)
+pub fn insp_subj_suffix(s: InspectSubject) -> str {
+    match s { .Durability | .Fluid | .Energy => "%", _ => "" }
+}
+
+/// Inspection Filter comparison operator (matches upstream `InspectionOp`).
+@derive(Copy, Eq)
+pub enum InspectOp {
+    /// No operator (always false).
+    None
+    /// Greater than (`>`).
+    Gt
+    /// Less than (`<`).
+    Lt
+    /// Less than or equal (`<=`).
+    Le
+    /// Greater than or equal (`>=`).
+    Ge
+    /// Equal (`==`).
+    Eq
+    /// Not equal (`!=`).
+    Ne
+}
+
+/// Converts `InspectOp` to wire byte.
+@budget(max_heap_allocs: 0)
+pub fn insp_op_to_u8(o: InspectOp) -> u8 {
+    match o { .None => 0u8, .Gt => 1u8, .Lt => 2u8, .Le => 3u8, .Ge => 4u8, .Eq => 5u8, .Ne => 6u8 }
+}
+
+/// Converts wire byte to `InspectOp`.
+@budget(max_heap_allocs: 0)
+pub fn insp_op_from_u8(v: u8) -> InspectOp {
+    match v { 1u8 => .Gt, 2u8 => .Lt, 3u8 => .Le, 4u8 => .Ge, 5u8 => .Eq, 6u8 => .Ne, _ => .None }
+}
+
+/// Returns symbol for `InspectOp`.
+@budget(max_heap_allocs: 0)
+pub fn insp_op_symbol(o: InspectOp) -> str {
+    match o { .None => "?", .Gt => ">", .Lt => "<", .Le => "<=", .Ge => ">=", .Eq => "=", .Ne => "!=" }
+}
+
+/// Evaluates `val <op> target`.
+@budget(max_heap_allocs: 0)
+pub fn insp_op_eval(o: InspectOp, val: i64, target: i64) -> bool {
+    match o {
+        .None => false,
+        .Gt => val > target,
+        .Lt => val < target,
+        .Le => val <= target,
+        .Ge => val >= target,
+        .Eq => val == target,
+        .Ne => val != target,
+    }
+}
+
+/// All 22 Modular Routers module types.
+@derive(Copy, Eq)
+pub enum ModuleKind {
+    /// Activator Module.
+    Activator
+    /// Breaker Module.
+    Breaker
+    /// Creative Module.
+    Creative
+    /// Detector Module.
+    Detector
+    /// Distributor Module.
+    Distributor
+    /// Dropper Module.
+    Dropper
+    /// Energy Distributor Module.
+    EnergyDistributor
+    /// Energy Output Module.
+    EnergyOutput
+    /// Extruder Module Mk1.
+    Extruder1
+    /// Extruder Module Mk2.
+    Extruder2
+    /// Flinger Module.
+    Flinger
+    /// Fluid Module Mk1.
+    Fluid1
+    /// Fluid Module Mk2.
+    Fluid2
+    /// Placer Module.
+    Placer
+    /// Player Module.
+    Player
+    /// Puller Module Mk1.
+    Puller1
+    /// Puller Module Mk2.
+    Puller2
+    /// Sender Module Mk1.
+    Sender1
+    /// Sender Module Mk2.
+    Sender2
+    /// Sender Module Mk3.
+    Sender3
+    /// Vacuum Module.
+    Vacuum
+    /// Void Module.
+    Void
+}
+
+/// Total number of module kinds.
+pub const MODULE_KIND_COUNT: u64 = 22u64
+
+/// Converts `ModuleKind` to index `0..22`.
+@budget(max_heap_allocs: 0)
+pub fn module_to_u8(k: ModuleKind) -> u8 {
+    match k {
+        .Activator => 0u8, .Breaker => 1u8, .Creative => 2u8, .Detector => 3u8,
+        .Distributor => 4u8, .Dropper => 5u8, .EnergyDistributor => 6u8, .EnergyOutput => 7u8,
+        .Extruder1 => 8u8, .Extruder2 => 9u8, .Flinger => 10u8, .Fluid1 => 11u8,
+        .Fluid2 => 12u8, .Placer => 13u8, .Player => 14u8, .Puller1 => 15u8,
+        .Puller2 => 16u8, .Sender1 => 17u8, .Sender2 => 18u8, .Sender3 => 19u8,
+        .Vacuum => 20u8, .Void => 21u8,
+    }
+}
+
+/// Converts index `0..22` to `ModuleKind`.
+@budget(max_heap_allocs: 0)
+pub fn module_from_u8(v: u8) -> Option<ModuleKind> {
+    match v {
+        0u8 => .Some(.Activator), 1u8 => .Some(.Breaker), 2u8 => .Some(.Creative), 3u8 => .Some(.Detector),
+        4u8 => .Some(.Distributor), 5u8 => .Some(.Dropper), 6u8 => .Some(.EnergyDistributor), 7u8 => .Some(.EnergyOutput),
+        8u8 => .Some(.Extruder1), 9u8 => .Some(.Extruder2), 10u8 => .Some(.Flinger), 11u8 => .Some(.Fluid1),
+        12u8 => .Some(.Fluid2), 13u8 => .Some(.Placer), 14u8 => .Some(.Player), 15u8 => .Some(.Puller1),
+        16u8 => .Some(.Puller2), 17u8 => .Some(.Sender1), 18u8 => .Some(.Sender2), 19u8 => .Some(.Sender3),
+        20u8 => .Some(.Vacuum), 21u8 => .Some(.Void),
+        _ => .None,
+    }
+}
+
+/// Returns registry path for `ModuleKind`.
+@budget(max_heap_allocs: 0)
+pub fn module_path(k: ModuleKind) -> str {
+    match k {
+        .Activator => "activator_module",
+        .Breaker => "breaker_module",
+        .Creative => "creative_module",
+        .Detector => "detector_module",
+        .Distributor => "distributor_module",
+        .Dropper => "dropper_module",
+        .EnergyDistributor => "energy_distributor_module",
+        .EnergyOutput => "energy_output_module",
+        .Extruder1 => "extruder_module_1",
+        .Extruder2 => "extruder_module_2",
+        .Flinger => "flinger_module",
+        .Fluid1 => "fluid_module",
+        .Fluid2 => "fluid_module_2",
+        .Placer => "placer_module",
+        .Player => "player_module",
+        .Puller1 => "puller_module_1",
+        .Puller2 => "puller_module_2",
+        .Sender1 => "sender_module_1",
+        .Sender2 => "sender_module_2",
+        .Sender3 => "sender_module_3",
+        .Vacuum => "vacuum_module",
+        .Void => "void_module",
+    }
+}
+
+/// Returns exact upstream `0x00RRGGBB` tint color for `ModuleKind`.
+@budget(max_heap_allocs: 0)
+pub fn module_tint_rgb(k: ModuleKind) -> u32 {
+    match k {
+        .Activator => 0xFFFFC3u32,
+        .Breaker => 0xF0D0D0u32,
+        .Creative => 0xBB26B9u32,
+        .Detector => 0xFFFFC3u32,
+        .Distributor => 0xF0F03Cu32,
+        .Dropper => 0xE6CCF0u32,
+        .EnergyDistributor => 0x4F095Au32,
+        .EnergyOutput => 0x6A0C78u32,
+        .Extruder1 => 0xE3AE1Bu32,
+        .Extruder2 => 0xE3AE1Bu32,
+        .Flinger => 0xE6CCF0u32,
+        .Fluid1 => 0x4FBFFFu32,
+        .Fluid2 => 0x40E0FFu32,
+        .Placer => 0xF0D0D0u32,
+        .Player => 0xFFD090u32,
+        .Puller1 => 0xC0C0FFu32,
+        .Puller2 => 0x8080FFu32,
+        .Sender1 => 0xDDFFA3u32,
+        .Sender2 => 0x95FF5Du32,
+        .Sender3 => 0x19FF0Bu32,
+        .Vacuum => 0x7830BFu32,
+        .Void => 0xFF0000u32,
+    }
+}
+
+/// Returns `true` when `k` is a targeted module (`ITargetedModule`).
+@budget(max_heap_allocs: 0)
+pub fn module_is_targeted(k: ModuleKind) -> bool {
+    match k {
+        .Sender2 | .Sender3 | .Puller2 | .Distributor | .EnergyDistributor | .Fluid2 => true,
+        _ => false,
+    }
+}
+
+/// Returns maximum bound targets for `k` (`0` for non-targeted modules).
+@budget(max_heap_allocs: 0)
+pub fn module_max_targets(k: ModuleKind) -> u64 {
+    match k {
+        .Distributor | .EnergyDistributor => 8u64,
+        .Sender2 | .Sender3 | .Puller2 | .Fluid2 => 1u64,
+        _ => 0u64,
+    }
+}
+
+/// Returns `true` when `k` uses a relative direction selector.
+@budget(max_heap_allocs: 0)
+pub fn module_is_directional(k: ModuleKind) -> bool {
+    match k {
+        .Creative | .Player | .Void => false,
+        _ => !module_is_targeted(k),
+    }
+}
+
+/// Returns `true` when `k` allows `RelativeDir.None` as an active omnidirectional mode.
+@budget(max_heap_allocs: 0)
+pub fn module_is_omni(k: ModuleKind) -> bool {
+    match k { .Detector | .Vacuum => true, _ => false }
+}
+
+/// Returns `true` when `k` implements `IRangedModule`.
+@budget(max_heap_allocs: 0)
+pub fn module_is_ranged(k: ModuleKind) -> bool {
+    match k {
+        .Activator | .Distributor | .EnergyDistributor | .Extruder1 | .Extruder2
+        | .Fluid2 | .Puller2 | .Sender1 | .Sender2 | .Vacuum => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `k` enforces a distance limit on bound targets (`Sender3` is unlimited/cross-dim).
+@budget(max_heap_allocs: 0)
+pub fn module_is_range_limited(k: ModuleKind) -> bool {
+    k != .Sender3
+}
+
+/// Returns `true` when `k` is a fluid module.
+@budget(max_heap_allocs: 0)
+pub fn module_is_fluid(k: ModuleKind) -> bool {
+    k == .Fluid1 || k == .Fluid2
+}
+
+/// Returns `true` when `k` stores a pickaxe (`IPickaxeUser`).
+@budget(max_heap_allocs: 0)
+pub fn module_is_pickaxe_user(k: ModuleKind) -> bool {
+    k == .Breaker || k == .Extruder1
+}
+
+/// Returns `true` when `k` switches its item icon via `custom_model_data` for pull mode.
+@budget(max_heap_allocs: 0)
+pub fn module_has_pull_icon(k: ModuleKind) -> bool {
+    k == .Distributor || k == .EnergyDistributor
+}
+
+/// Returns `0xRRGGBBAA` target-highlight color for a held targeted module.
+@budget(max_heap_allocs: 0)
+pub fn module_target_rgba(k: ModuleKind) -> u32 {
+    match k {
+        .Distributor => 0xB0FF9080u32,
+        .EnergyDistributor => 0xE0808080u32,
+        .Fluid2 => 0x40E0FF80u32,
+        .Puller2 => 0x8080FF80u32,
+        .Sender2 => 0x95FF5D80u32,
+        .Sender3 => 0x19FF0B80u32,
+        _ => 0xFFFFFF80u32,
+    }
+}
+
+/// All 9 Modular Routers upgrade types.
+@derive(Copy, Eq)
+pub enum UpgradeKind {
+    /// Blast Upgrade (explosion & boss immunity).
+    Blast
+    /// Camouflage Upgrade (mimic blockstate).
+    Camouflage
+    /// Energy Upgrade (FE buffer & transfer rate).
+    Energy
+    /// Fluid Upgrade (mB/t transfer rate).
+    Fluid
+    /// Muffler Upgrade (1=sound, 2=particles/beams, 3=active glow).
+    Muffler
+    /// Security Upgrade (owner + up to 6 trusted players).
+    Security
+    /// Speed Upgrade (reduces tick interval).
+    Speed
+    /// Stack Upgrade (doubles items/tick up to 64).
+    Stack
+    /// Sync Upgrade (aligns router tick phase).
+    Sync
+}
+
+/// Total number of upgrade kinds.
+pub const UPGRADE_KIND_COUNT: u64 = 9u64
+
+/// Converts `UpgradeKind` to index `0..9`.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_to_u8(k: UpgradeKind) -> u8 {
+    match k {
+        .Blast => 0u8, .Camouflage => 1u8, .Energy => 2u8, .Fluid => 3u8, .Muffler => 4u8,
+        .Security => 5u8, .Speed => 6u8, .Stack => 7u8, .Sync => 8u8,
+    }
+}
+
+/// Converts index `0..9` to `UpgradeKind`.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_from_u8(v: u8) -> Option<UpgradeKind> {
+    match v {
+        0u8 => .Some(.Blast), 1u8 => .Some(.Camouflage), 2u8 => .Some(.Energy),
+        3u8 => .Some(.Fluid), 4u8 => .Some(.Muffler), 5u8 => .Some(.Security),
+        6u8 => .Some(.Speed), 7u8 => .Some(.Stack), 8u8 => .Some(.Sync),
+        _ => .None,
+    }
+}
+
+/// Returns registry path for `UpgradeKind`.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_path(k: UpgradeKind) -> str {
+    match k {
+        .Blast => "blast_upgrade",
+        .Camouflage => "camouflage_upgrade",
+        .Energy => "energy_upgrade",
+        .Fluid => "fluid_upgrade",
+        .Muffler => "muffler_upgrade",
+        .Security => "security_upgrade",
+        .Speed => "speed_upgrade",
+        .Stack => "stack_upgrade",
+        .Sync => "sync_upgrade",
+    }
+}
+
+/// Returns maximum installed stack size in a router upgrade slot (matches upstream `getInstalledStackLimit`).
+@budget(max_heap_allocs: 0)
+pub fn upgrade_stack_limit(k: UpgradeKind) -> i32 {
+    match k {
+        .Energy => 64i32,
+        .Fluid => 35i32,
+        .Speed => 9i32,
+        .Stack => 6i32,
+        .Muffler => 3i32,
+        .Blast | .Camouflage | .Security | .Sync => 1i32,
+    }
+}
+
+/// All 11 Modular Routers augment types.
+@derive(Copy, Eq)
+pub enum AugmentKind {
+    /// Fast Pickup Augment (Vacuum).
+    FastPickup
+    /// Filter Round Robin Augment (all except Creative).
+    FilterRoundRobin
+    /// Mimic Augment (Extruder Mk2).
+    Mimic
+    /// Pickup Delay Augment (Dropper/Flinger).
+    PickupDelay
+    /// Pushing Augment (Extruder Mk1/Mk2).
+    Pushing
+    /// Range Down Augment (ranged modules).
+    RangeDown
+    /// Range Up Augment (ranged modules).
+    RangeUp
+    /// Redstone Augment (all modules).
+    Redstone
+    /// Regulator Augment (all except Detector/Extruder Mk2).
+    Regulator
+    /// Stack Augment (item-moving modules).
+    Stack
+    /// XP Vacuum Augment (Vacuum).
+    XpVacuum
+}
+
+/// Total number of augment kinds.
+pub const AUGMENT_KIND_COUNT: u64 = 11u64
+
+/// Converts `AugmentKind` to index `0..11`.
+@budget(max_heap_allocs: 0)
+pub fn augment_to_u8(k: AugmentKind) -> u8 {
+    match k {
+        .FastPickup => 0u8, .FilterRoundRobin => 1u8, .Mimic => 2u8, .PickupDelay => 3u8,
+        .Pushing => 4u8, .RangeDown => 5u8, .RangeUp => 6u8, .Redstone => 7u8,
+        .Regulator => 8u8, .Stack => 9u8, .XpVacuum => 10u8,
+    }
+}
+
+/// Converts index `0..11` to `AugmentKind`.
+@budget(max_heap_allocs: 0)
+pub fn augment_from_u8(v: u8) -> Option<AugmentKind> {
+    match v {
+        0u8 => .Some(.FastPickup), 1u8 => .Some(.FilterRoundRobin), 2u8 => .Some(.Mimic),
+        3u8 => .Some(.PickupDelay), 4u8 => .Some(.Pushing), 5u8 => .Some(.RangeDown),
+        6u8 => .Some(.RangeUp), 7u8 => .Some(.Redstone), 8u8 => .Some(.Regulator),
+        9u8 => .Some(.Stack), 10u8 => .Some(.XpVacuum),
+        _ => .None,
+    }
+}
+
+/// Returns registry path for `AugmentKind`.
+@budget(max_heap_allocs: 0)
+pub fn augment_path(k: AugmentKind) -> str {
+    match k {
+        .FastPickup => "fast_pickup_augment",
+        .FilterRoundRobin => "filter_round_robin_augment",
+        .Mimic => "mimic_augment",
+        .PickupDelay => "pickup_delay_augment",
+        .Pushing => "pushing_augment",
+        .RangeDown => "range_down_augment",
+        .RangeUp => "range_up_augment",
+        .Redstone => "redstone_augment",
+        .Regulator => "regulator_augment",
+        .Stack => "stack_augment",
+        .XpVacuum => "xp_vacuum_augment",
+    }
+}
+
+/// Returns maximum allowed count of `aug` inside a module of kind `mk` (given `base_range`, `max_range`).
+@budget(max_heap_allocs: 0)
+pub fn augment_max_for(aug: AugmentKind, mk: ModuleKind, base_range: i32, max_range: i32) -> i32 {
+    match aug {
+        .FastPickup => if mk == .Vacuum { 1i32 } else { 0i32 },
+        .XpVacuum => if mk == .Vacuum { 1i32 } else { 0i32 },
+        .FilterRoundRobin => if mk == .Creative { 0i32 } else { 1i32 },
+        .Mimic => if mk == .Extruder2 { 1i32 } else { 0i32 },
+        .PickupDelay => if mk == .Dropper || mk == .Flinger { 20i32 } else { 0i32 },
+        .Pushing => if mk == .Extruder1 || mk == .Extruder2 { 64i32 } else { 0i32 },
+        .RangeUp => if module_is_ranged(mk) && max_range > base_range { max_range - base_range } else { 0i32 },
+        .RangeDown => if module_is_ranged(mk) && base_range > 1i32 { base_range - 1i32 } else { 0i32 },
+        .Redstone => 1i32,
+        .Regulator => if mk == .Detector || mk == .Extruder2 { 0i32 } else { 1i32 },
+        .Stack => match mk {
+            .Detector | .Extruder1 | .Extruder2 | .Breaker | .Placer | .Fluid1 | .Fluid2 => 0i32,
+            _ => 6i32,
+        },
+    }
+}
+
+/// All 5 Modular Routers smart filter types.
+@derive(Copy, Eq)
+pub enum FilterKind {
+    /// Bulk Item Filter (54 ghost slots).
+    BulkItem
+    /// Inspection Filter (up to 6 stat comparisons).
+    Inspection
+    /// Mod Filter (up to 6 mod namespaces).
+    Mod
+    /// Regex Filter (up to 6 bounded regexes on item path).
+    Regex
+    /// Tag Filter (up to 6 item tags).
+    Tag
+}
+
+/// Total number of smart filter kinds.
+pub const FILTER_KIND_COUNT: u64 = 5u64
+
+/// Converts `FilterKind` to index `0..5`.
+@budget(max_heap_allocs: 0)
+pub fn filter_to_u8(k: FilterKind) -> u8 {
+    match k { .BulkItem => 0u8, .Inspection => 1u8, .Mod => 2u8, .Regex => 3u8, .Tag => 4u8 }
+}
+
+/// Converts index `0..5` to `FilterKind`.
+@budget(max_heap_allocs: 0)
+pub fn filter_from_u8(v: u8) -> Option<FilterKind> {
+    match v {
+        0u8 => .Some(.BulkItem), 1u8 => .Some(.Inspection), 2u8 => .Some(.Mod),
+        3u8 => .Some(.Regex), 4u8 => .Some(.Tag), _ => .None,
+    }
+}
+
+/// Returns registry path for `FilterKind`.
+@budget(max_heap_allocs: 0)
+pub fn filter_path(k: FilterKind) -> str {
+    match k {
+        .BulkItem => "bulk_item_filter",
+        .Inspection => "inspection_filter",
+        .Mod => "mod_filter",
+        .Regex => "regex_filter",
+        .Tag => "tag_filter",
+    }
+}
+
+/// Precomputed canonical `xxh64` hashes for zero-allocation hot-path checks.
+@derive(Copy)
+pub struct IdCache {
+    /// `modularrouters:modular_router`.
+    pub router: u64
+    /// `modularrouters:template_frame`.
+    pub template_frame: u64
+    /// `modularrouters:blank_module`.
+    pub blank_module: u64
+    /// `modularrouters:blank_upgrade`.
+    pub blank_upgrade: u64
+    /// `modularrouters:override_card`.
+    pub override_card: u64
+    /// `modularrouters:augment_core`.
+    pub augment_core: u64
+    /// Hashes for all 22 modules indexed by `module_to_u8`.
+    pub modules: [u64; 22]
+    /// Hashes for all 9 upgrades indexed by `upgrade_to_u8`.
+    pub upgrades: [u64; 9]
+    /// Hashes for all 11 augments indexed by `augment_to_u8`.
+    pub augments: [u64; 11]
+    /// Hashes for all 5 smart filters indexed by `filter_to_u8`.
+    pub filters: [u64; 5]
+    /// Sound hashes.
+    pub snd_error: u64
+    /// `modularrouters:success`.
+    pub snd_success: u64
+    /// `modularrouters:thud`.
+    pub snd_thud: u64
+    /// Keybind hashes.
+    pub kb_configure: u64
+    /// `modularrouters:module_info`.
+    pub kb_module_info: u64
+    /// Tag hashes.
+    pub tag_pickaxes: u64
+    /// `modularrouters:camo_blacklist`.
+    pub tag_camo_blacklist: u64
+    /// `modularrouters:activator_blacklist`.
+    pub tag_activator_blacklist: u64
+    /// `modularrouters:player_module_blacklist`.
+    pub tag_player_blacklist: u64
+    /// `modularrouters:activator_interact_blacklist`.
+    pub tag_act_interact_bl: u64
+    /// `modularrouters:activator_attack_blacklist`.
+    pub tag_act_attack_bl: u64
+    /// Common vanilla item/fluid/entity hashes.
+    pub bucket: u64
+    /// `minecraft:water_bucket`.
+    pub water_bucket: u64
+    /// `minecraft:lava_bucket`.
+    pub lava_bucket: u64
+    /// `minecraft:powder_snow_bucket`.
+    pub powder_snow_bucket: u64
+    /// `minecraft:milk_bucket`.
+    pub milk_bucket: u64
+    /// `minecraft:water`.
+    pub fluid_water: u64
+    /// `minecraft:lava`.
+    pub fluid_lava: u64
+    /// `minecraft:powder_snow`.
+    pub powder_snow: u64
+    /// `minecraft:stone_pickaxe`.
+    pub stone_pickaxe: u64
+    /// `minecraft:bone_meal`.
+    pub bone_meal: u64
+    /// `minecraft:experience_bottle`.
+    pub xp_bottle: u64
+    /// `minecraft:redstone_block`.
+    pub redstone_block: u64
+    /// `minecraft:item` entity type.
+    pub ent_item: u64
+    /// `minecraft:experience_orb` entity type.
+    pub ent_xp_orb: u64
+    /// `minecraft:player` entity type.
+    pub ent_player: u64
+    /// `minecraft:cloud` particle.
+    pub part_cloud: u64
+    /// `minecraft:large_smoke` particle.
+    pub part_large_smoke: u64
+    /// Custom recipe hashes.
+    pub rec_breaker: u64
+    /// `modularrouters:extruder_module_1`.
+    pub rec_extruder1: u64
+    /// `modularrouters:reset_module`.
+    pub rec_reset: u64
+    /// Canonical `marrow:fe` energy resource hash (`0` also accepted for `PORT_DOMAIN_ENERGY`).
+    pub energy_fe: u64
+    /// Component key hashes.
+    pub comp_module: u64
+    /// `modularrouters:filter`.
+    pub comp_filter: u64
+    /// `modularrouters:upgrade`.
+    pub comp_upgrade: u64
+    /// `modularrouters:router`.
+    pub comp_router: u64
+    /// `modularrouters:reset_refund`.
+    pub comp_reset_refund: u64
+    /// `marrow:energy`.
+    pub comp_energy: u64
+    /// `marrow:fluid`.
+    pub comp_fluid: u64
+}
+
+/// Builds a populated `IdCache`.
+pub fn IdCache.new() -> IdCache {
+    let mods: [u64; 22] = [0u64; 22]
+    let i: u64 = 0u64
+    while i < 22u64 {
+        if module_from_u8(i.to_u8()) is .Some(k) { mods[i] = mr_hash(module_path(k)) }
+        i += 1u64
+    }
+    let upgs: [u64; 9] = [0u64; 9]
+    let u: u64 = 0u64
+    while u < 9u64 {
+        if upgrade_from_u8(u.to_u8()) is .Some(k) { upgs[u] = mr_hash(upgrade_path(k)) }
+        u += 1u64
+    }
+    let augs: [u64; 11] = [0u64; 11]
+    let a: u64 = 0u64
+    while a < 11u64 {
+        if augment_from_u8(a.to_u8()) is .Some(k) { augs[a] = mr_hash(augment_path(k)) }
+        a += 1u64
+    }
+    let flts: [u64; 5] = [0u64; 5]
+    let f: u64 = 0u64
+    while f < 5u64 {
+        if filter_from_u8(f.to_u8()) is .Some(k) { flts[f] = mr_hash(filter_path(k)) }
+        f += 1u64
+    }
+    IdCache {
+        router: mr_hash(BLK_ROUTER),
+        template_frame: mr_hash(BLK_TEMPLATE_FRAME),
+        blank_module: mr_hash("blank_module"),
+        blank_upgrade: mr_hash("blank_upgrade"),
+        override_card: mr_hash("override_card"),
+        augment_core: mr_hash("augment_core"),
+        modules: mods,
+        upgrades: upgs,
+        augments: augs,
+        filters: flts,
+        snd_error: mr_hash(SND_ERROR),
+        snd_success: mr_hash(SND_SUCCESS),
+        snd_thud: mr_hash(SND_THUD),
+        kb_configure: mr_hash(KB_CONFIGURE),
+        kb_module_info: mr_hash(KB_MODULE_INFO),
+        tag_pickaxes: id_hash_str("minecraft:pickaxes"),
+        tag_camo_blacklist: mr_hash("camo_blacklist"),
+        tag_activator_blacklist: mr_hash("activator_blacklist"),
+        tag_player_blacklist: mr_hash("player_module_blacklist"),
+        tag_act_interact_bl: mr_hash("activator_interact_blacklist"),
+        tag_act_attack_bl: mr_hash("activator_attack_blacklist"),
+        bucket: id_hash_str("minecraft:bucket"),
+        water_bucket: id_hash_str("minecraft:water_bucket"),
+        lava_bucket: id_hash_str("minecraft:lava_bucket"),
+        powder_snow_bucket: id_hash_str("minecraft:powder_snow_bucket"),
+        milk_bucket: id_hash_str("minecraft:milk_bucket"),
+        fluid_water: id_hash_str("minecraft:water"),
+        fluid_lava: id_hash_str("minecraft:lava"),
+        powder_snow: id_hash_str("minecraft:powder_snow"),
+        stone_pickaxe: id_hash_str("minecraft:stone_pickaxe"),
+        bone_meal: id_hash_str("minecraft:bone_meal"),
+        xp_bottle: id_hash_str("minecraft:experience_bottle"),
+        redstone_block: id_hash_str("minecraft:redstone_block"),
+        ent_item: id_hash_str("minecraft:item"),
+        ent_xp_orb: id_hash_str("minecraft:experience_orb"),
+        ent_player: id_hash_str("minecraft:player"),
+        part_cloud: id_hash_str("minecraft:cloud"),
+        part_large_smoke: id_hash_str("minecraft:large_smoke"),
+        rec_breaker: mr_hash("breaker_module"),
+        rec_extruder1: mr_hash("extruder_module_1"),
+        rec_reset: mr_hash("reset_module"),
+        energy_fe: id_hash_str("marrow:energy"),
+        comp_module: id_hash_str(COMP_KEY_MODULE),
+        comp_filter: id_hash_str(COMP_KEY_FILTER),
+        comp_upgrade: id_hash_str(COMP_KEY_UPGRADE),
+        comp_router: id_hash_str(COMP_KEY_ROUTER),
+        comp_reset_refund: id_hash_str(COMP_KEY_RESET_REFUND),
+        comp_energy: id_hash_str(component.KEY_ENERGY),
+        comp_fluid: id_hash_str(component.KEY_FLUID),
+    }
+}
+
+/// Resolves `h` to a `ModuleKind` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn IdCache.module_of(ids: IdCache, h: u64) -> Option<ModuleKind> {
+    if h == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < 22u64 {
+        if ids.modules[i] == h { return module_from_u8(i.to_u8()) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolves `h` to an `UpgradeKind` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn IdCache.upgrade_of(ids: IdCache, h: u64) -> Option<UpgradeKind> {
+    if h == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if ids.upgrades[i] == h { return upgrade_from_u8(i.to_u8()) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolves `h` to an `AugmentKind` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn IdCache.augment_of(ids: IdCache, h: u64) -> Option<AugmentKind> {
+    if h == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < 11u64 {
+        if ids.augments[i] == h { return augment_from_u8(i.to_u8()) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolves `h` to a `FilterKind` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn IdCache.filter_of(ids: IdCache, h: u64) -> Option<FilterKind> {
+    if h == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < 5u64 {
+        if ids.filters[i] == h { return filter_from_u8(i.to_u8()) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `h` is any Modular Routers item (used for camo-router highlight & tooltips).
+@budget(max_heap_allocs: 0)
+pub fn IdCache.is_mr_item(ids: IdCache, h: u64) -> bool {
+    if h == 0u64 { return false }
+    if h == ids.router || h == ids.blank_module || h == ids.blank_upgrade
+        || h == ids.override_card || h == ids.augment_core {
+        return true
+    }
+    ids.module_of(h).is_some() || ids.upgrade_of(h).is_some()
+        || ids.augment_of(h).is_some() || ids.filter_of(h).is_some()
+}
+
+/// Returns `true` when `h` is a Modular Routers item that shows camouflaged routers when held.
+@budget(max_heap_allocs: 0)
+pub fn IdCache.shows_camo_when_held(ids: IdCache, h: u64) -> bool {
+    h == ids.router || ids.module_of(h).is_some() || ids.upgrade_of(h).is_some()
+}
+
+priv fn make_block_def(hardness: f32, blast_res: f32, render_layer: u8, flags: u32, state_bits: u16, map_color: u32) -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness: hardness,
+        blast_res: blast_res,
+        light_level: 0u8,
+        min_tool_tier: 0u8,
+        tool_kind_mask: 0u16,
+        render_layer: render_layer,
+        flags: flags,
+        state_bits: state_bits,
+        model_id: 0u32,
+        loot_table_id: 0u32,
+        map_color: map_color,
+    }
+}
+
+priv fn make_item_def(max_stack: u16, category: u8, flags: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        max_stack: max_stack,
+        durability: 0u32,
+        rarity: content.RARITY_COMMON,
+        category: category,
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 1.0f32,
+        harvest_tier: 0u8,
+        enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        energy_cap: 0u64,
+        nutrition: 0u16,
+        saturation: 0.0f32,
+        flags: flags,
+        block_id: 0u32,
+        model_id: 0u32,
+        tab_id: content.CREATIVE_TAB_UNASSIGNED,
+    }
+}
+
+priv fn add_tab_item(mut pack: content.ContentPackBuilder, path: str, max_stack: u16, category: u8, flags: u32) {
+    pack.add_item_in_tab(MOD_ID, path, make_item_def(max_stack, category, flags), MOD_ID, TAB_PATH)
+}
+
+priv fn add_sound_def(mut pack: content.ContentPackBuilder, path: str, subtitle: str) {
+    pack.add_sound(MOD_ID, path, subtitle, content.SoundDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        subtitle_off: 0u32,
+        subtitle_len: 0u32,
+        volume: 1.0f32,
+        pitch: 1.0f32,
+        range: 16.0f32,
+        flags: 0u32,
+    })
+}
+
+priv fn add_gui_keybind(mut pack: content.ContentPackBuilder, path: str, default_key: u16) {
+    pack.add_keybind(MOD_ID, path, KEYBIND_CATEGORY, content.KeybindDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        category_off: 0u32,
+        category_len: 0u32,
+        default_key: default_key,
+        mod_mask: 0u16,
+        context: content.KEYCTX_GUI,
+    })
+}
+
+/// Registers all Modular Routers blocks (2), items (52), creative tab (1),
+/// state property (1), sound events (3), and GUI keybinds (2) into `pack`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    // Creative tab (`modularrouters:default`), icon = modular_router.
+    pack.add_creative_tab_with_icon(
+        MOD_ID,
+        TAB_PATH,
+        TAB_TITLE_KEY,
+        content.CreativeTabDef {
+            id_hash: 0u64,
+            name_off: 0u32,
+            name_len: 0u32,
+            title_off: 0u32,
+            title_len: 0u32,
+            icon_item_id: content.CREATIVE_TAB_ICON_NONE,
+            sort_order: 0u16,
+            flags: 0u16,
+        },
+        MOD_ID,
+        BLK_ROUTER,
+    )
+
+    // Custom boolean property `can_emit` on `modular_router`.
+    pack.add_state_prop(MOD_ID, PROP_CAN_EMIT, "", content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_BOOL,
+        bit_width: 1u8,
+        value_count: 2u16,
+        min_val: 0i16,
+        default_val: 0u16,
+    })
+    let router_props: [u64; 1] = [mr_hash(PROP_CAN_EMIT)]
+
+    // 1. modular_router: strength(1.5, 6.0), METAL sound, noOcclusion (for camo mimics),
+    //    horizontal facing + active + can_emit, comparator + sided redstone, neighbor event.
+    pack.add_block_with_state_props(
+        MOD_ID,
+        BLK_ROUTER,
+        make_block_def(
+            1.5f32,
+            6.0f32,
+            content.RENDER_CUTOUT,
+            content.BLK_EMITS_REDSTONE | content.BLK_HAS_COMPARATOR,
+            content.STATE_FACING | content.STATE_ACTIVE,
+            0xA7A7A7u32,
+        ),
+        router_props,
+    )
+    let _ = pack.set_block_sound(MOD_ID, BLK_ROUTER, .Metal)
+    let r_ex: content.BlockExtras = content.block_extras_default()
+    r_ex.flags = content.MBLX_NEIGHBOR_EVENT
+    r_ex.push_reaction = content.PUSH_IMMOVEABLE
+    let _ = pack.set_block_extras(MOD_ID, BLK_ROUTER, r_ex)
+
+    // 2. template_frame: no BlockItem, strength(0, 0), noOcclusion, zero drops, immovable.
+    pack.add_block(
+        MOD_ID,
+        BLK_TEMPLATE_FRAME,
+        make_block_def(
+            0.0f32,
+            0.0f32,
+            content.RENDER_CUTOUT,
+            content.BLK_EMITS_REDSTONE | content.BLK_NO_SUFFOCATE,
+            0u16,
+            0x707070u32,
+        ),
+    )
+    let tf_ex: content.BlockExtras = content.block_extras_default()
+    tf_ex.push_reaction = content.PUSH_IMMOVEABLE
+    let _ = pack.set_block_extras(MOD_ID, BLK_TEMPLATE_FRAME, tf_ex)
+
+    // Items in exact upstream ModCreativeModeTabs.ItemSorter order:
+    // BlockItem -> Modules (22) -> Upgrades (9) -> Augments (11) -> SmartFilters (5) -> Base (4).
+    add_tab_item(mut pack, BLK_ROUTER, 64u16, content.ITEM_BLOCK_ITEM, content.ITEM_NO_CONTAINER_WHEN_META)
+
+    let mod_flags: u32 = content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_CLIENT | content.ITEM_NO_CREATIVE_BREAK
+    let i: u64 = 0u64
+    while i < 22u64 {
+        if module_from_u8(i.to_u8()) is .Some(mk) {
+            let fl: u32 = if module_is_targeted(mk) || mk == .Player {
+                mod_flags | content.ITEM_USE_FIRST
+            } else {
+                mod_flags
+            }
+            add_tab_item(mut pack, module_path(mk), 64u16, content.ITEM_PLAIN, fl)
+        }
+        i += 1u64
+    }
+
+    let u: u64 = 0u64
+    while u < 9u64 {
+        if upgrade_from_u8(u.to_u8()) is .Some(uk) {
+            let fl: u32 = match uk {
+                .Camouflage => content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_ON_CLIENT | content.ITEM_USE_FIRST,
+                .Sync => content.ITEM_CONSUME_USE_CLIENT,
+                .Security => content.ITEM_CONSUME_USE_CLIENT,
+                _ => 0u32,
+            }
+            add_tab_item(mut pack, upgrade_path(uk), 64u16, content.ITEM_UPGRADE, fl)
+        }
+        u += 1u64
+    }
+
+    let a: u64 = 0u64
+    while a < 11u64 {
+        if augment_from_u8(a.to_u8()) is .Some(ak) {
+            add_tab_item(mut pack, augment_path(ak), 64u16, content.ITEM_PLAIN, 0u32)
+        }
+        a += 1u64
+    }
+
+    let f: u64 = 0u64
+    while f < 5u64 {
+        if filter_from_u8(f.to_u8()) is .Some(fk) {
+            let fl: u32 = if fk == .BulkItem {
+                content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_CLIENT | content.ITEM_USE_FIRST
+            } else {
+                content.ITEM_CONSUME_USE_CLIENT
+            }
+            add_tab_item(mut pack, filter_path(fk), 64u16, content.ITEM_PLAIN, fl)
+        }
+        f += 1u64
+    }
+
+    // 4 base crafting/admin items (alphabetical by display name, matching ItemSorter).
+    add_tab_item(mut pack, "augment_core", 64u16, content.ITEM_PLAIN, 0u32)
+    add_tab_item(mut pack, "blank_module", 64u16, content.ITEM_PLAIN, 0u32)
+    add_tab_item(mut pack, "blank_upgrade", 64u16, content.ITEM_PLAIN, 0u32)
+    add_tab_item(mut pack, "override_card", 64u16, content.ITEM_PLAIN, 0u32)
+
+    // 3 sound events (error & success are clean-room MIT; thud is CC0 1.0).
+    add_sound_def(mut pack, SND_ERROR, "modularrouters.chatText.subtitle.error")
+    add_sound_def(mut pack, SND_SUCCESS, "modularrouters.chatText.subtitle.success")
+    add_sound_def(mut pack, SND_THUD, "modularrouters.chatText.subtitle.thud")
+
+    // 2 GUI keybinds (default C).
+    add_gui_keybind(mut pack, KB_CONFIGURE, KEY_DEFAULT_C)
+    add_gui_keybind(mut pack, KB_MODULE_INFO, KEY_DEFAULT_C)
+}

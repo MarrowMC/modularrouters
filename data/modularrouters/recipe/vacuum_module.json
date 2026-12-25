@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:blank_module",
+    "minecraft:hopper",
+    "minecraft:ender_eye"
+  ],
+  "result": {
+    "id": "modularrouters:vacuum_module"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "D": "minecraft:dispenser",
+    "L": "minecraft:lever",
+    "M": "modularrouters:blank_module",
+    "Q": "#c:gems/quartz",
+    "R": "#c:dusts/redstone"
+  },
+  "pattern": [
+    "RLR",
+    "DMD",
+    "RQR"
+  ],
+  "result": {
+    "id": "modularrouters:activator_module"
+  }
+}

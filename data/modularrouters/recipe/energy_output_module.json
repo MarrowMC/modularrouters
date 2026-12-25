@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "modularrouters:blank_module",
+    "G": "#c:ingots/gold",
+    "Q": "#c:gems/quartz",
+    "R": "#c:storage_blocks/redstone"
+  },
+  "pattern": [
+    " R ",
+    "GBG",
+    " Q "
+  ],
+  "result": {
+    "id": "modularrouters:energy_output_module"
+  }
+}

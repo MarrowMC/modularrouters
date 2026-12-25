@@ -1,0 +1,2039 @@
+namespace modularrouters
+
+// Server-side router execution engine, `PortBus` registration, unified target
+// I/O (sibling routers, cross-mod `PortBus` endpoints such as `storagedrawers`,
+// and vanilla containers via `storage_transfer_ex`, including cross-dimension
+// `Sender Mk3`), and all 22 module executors.
+//
+// Core-gap fail-closed contract (zero hacks, zero stubs, zero voided items):
+// - `Activator`: `ITEM_OR_BLOCK` executes `minecraft:bone_meal` via `apply_bonemeal`;
+//   all other `useItemOn`/`useItem`/`interactOn`/`attack` fail closed pending `GAP-MR-01`.
+// - `Placer` / `Extruder Mk1` extend: places plain `BlockItem`s (and own `modular_router`
+//   preserving saved state); fails closed on foreign `BlockItem`s carrying container,
+//   block-entity data, or custom-name components pending `GAP-MR-01`.
+// - `Breaker` / `Extruder Mk1` retract: performs all safety/range/border/filter checks,
+//   skips air/fluid on retract, and fails closed on solid block breaking pending
+//   `GAP-BG2-04` (`roll_block_loot`) and `GAP-MR-03` (`block_tool_check_for`).
+// - `Player` `Section.Ender`: fails closed pending `GAP-MR-02` (`player_ender_chest_transfer`).
+// - `Vacuum`: `ItemEntity.hasPickUpDelay()` check awaits `GAP-ART-08.2` (`ED_FLAG_PICKUP_DELAY`).
+// - `Fluid`: vanilla water (source & waterlogged), lava, powder snow, and `PortBus`
+//   fluid tanks work live; arbitrary modded `BucketPickup`/`LiquidBlockContainer`
+//   await `GAP-MR-05` and custom-dim `WATER_EVAPORATES` awaits `GAP-BG2-04`.
+
+/// Deterministic xorshift64* PRNG step for `Random` distributor/activator/sync.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn rng_next_u64(mut seed: u64) -> u64 {
+    let x: u64 = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    x ^= x >> 12u64
+    x ^= x << 25u64
+    x ^= x >> 27u64
+    seed = x
+    x * 0x2545_F491_4F6C_DD1Du64
+}
+
+/// Returns `true` when the chunk containing `pos` is currently loaded (never force-loads).
+pub fn is_pos_loaded(pos: DimPos) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.is_loaded(pos.dim, pos.x >> 4i32, pos.z >> 4i32)
+}
+
+/// Returns `true` when `pos` lies inside `pos.dim`'s world border (or when no border is reported).
+pub fn is_in_world_border(pos: DimPos) -> bool needs { marrow.WorldRead } {
+    let .Some(wb) = marrow.WorldRead.world_border(pos.dim) else { return true }
+    let x: f64 = pos.x.to_f64() + 0.5f64
+    let z: f64 = pos.z.to_f64() + 0.5f64
+    x >= wb.min_x && x < wb.max_x && z >= wb.min_z && z < wb.max_z
+}
+
+/// Finds the online `player_id` matching `uuid` (or `0` when offline/nil).
+pub fn find_online_player_by_uuid(uuid: Uuid128) -> u32 needs { marrow.WorldRead } {
+    if !uuid_is_set(uuid) { return 0u32 }
+    let pids: [u32; 128] = [0u32; 128]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 128u64 {
+        let pid: u32 = pids[i]
+        if marrow.WorldRead.player_uuid(pid) is .Some((hi, lo)) {
+            if hi == uuid.hi && lo == uuid.lo { return pid }
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Checks `world_border` and (if the router's owner is online) `player_may_interact`.
+/// Returns `(allowed, online_owner_pid)`.
+pub fn check_router_world_perm(owner: OwnerInfo, target: DimPos) -> (bool, u32) needs { marrow.WorldRead } {
+    if !is_pos_loaded(target) || !is_in_world_border(target) { return (false, 0u32) }
+    let pid: u32 = find_online_player_by_uuid(owner.uuid)
+    if pid != 0u32 {
+        if !marrow.WorldRead.player_may_interact(pid, target.dim, target.x, target.y, target.z) {
+            return (false, pid)
+        }
+    }
+    (true, pid)
+}
+
+/// Returns `BlockFacts` for `state_id`.
+pub fn query_block_facts(state_id: u32) -> marrow.BlockFacts needs { marrow.WorldRead } {
+    let inp: [u32; 1] = [state_id]
+    let out: [marrow.BlockFacts; 1] = [marrow.BlockFacts { flags: 0u32, hardness: 0.0f32, first_box: 0u32, box_count: 0u32 }]
+    let _ = marrow.WorldRead.block_facts(inp, mut out)
+    out[0u64]
+}
+
+/// Returns `true` when `state_id` is air.
+pub fn is_state_air(state_id: u32) -> bool needs { marrow.WorldRead } {
+    if state_id == 0u32 { return true }
+    let bf: marrow.BlockFacts = query_block_facts(state_id)
+    (bf.flags & marrow.BLOCK_AIR) != 0u32
+}
+
+/// Returns `true` when `state_id` is a valid block for `Camouflage Upgrade` or `Extruder Mk2` template.
+pub fn is_state_ok_for_camo(ids: IdCache, state_id: u32) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED { return false }
+    let bf: marrow.BlockFacts = query_block_facts(state_id)
+    if (bf.flags & (marrow.BLOCK_AIR | marrow.BLOCK_FLUID_ANY)) != 0u32 { return false }
+    let name: str = read_block_state_name(state_id)
+    if name.is_empty() { return false }
+    let base: str = state_base_id(name)
+    if base == "minecraft:air" || base == "minecraft:cave_air" || base == "minecraft:void_air" { return false }
+    if base == "modularrouters:modular_router" || base == "modularrouters:template_frame" { return false }
+    if id_namespace(base) == "chiselsandbits" { return false }
+    let bh: u64 = id_hash_str(base)
+    if marrow.Data.tag_has(ids.tag_camo_blacklist, resource.key_from_bits(bh)) { return false }
+    // Reject entity-rendered blocks with no model (chests/beds/signs/etc. still have BLOCK_ENTITY;
+    // upstream checks RenderShape.MODEL; reject chests/shulkers/banners/beds/heads/conduit/bell/decorated_pot).
+    if base.ends_with("chest") || base.ends_with("shulker_box") || base.ends_with("_bed")
+        || base.ends_with("_banner") || base.ends_with("_sign") || base.ends_with("_head")
+        || base.ends_with("_skull") || base == "minecraft:conduit" || base == "minecraft:decorated_pot"
+        || base == "minecraft:barrier" || base == "minecraft:light" || base == "minecraft:structure_void" {
+        return false
+    }
+    true
+}
+
+/// Plays a 3D world sound for `r` if `r.muffler_count == 0` (respecting Muffler Upgrade level 1).
+pub fn router_play_sound(r: RouterNode, pos: DimPos, sound_hash: u64, volume: f32, pitch: f32) needs { marrow.WorldWrite } {
+    if r.muffler_count > 0i32 || sound_hash == 0u64 || volume <= 0.0f32 { return }
+    let fl: u16 = wire.SOUND_HAS_SOURCE | ((marrow.SOUND_SOURCE_BLOCKS.to_u16()) << wire.SOUND_SOURCE_SHIFT)
+    let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+    marrow.WorldWrite.play_sound(sound_hash, 0u64, pos.dim, p, volume, pitch, fl)
+}
+
+/// Plays a feedback bleep sound at `pos` (for target binding / security / camo / sync).
+pub fn play_bleep(pos: DimPos, sound_hash: u64, volume: f32, pitch: f32) needs { marrow.WorldWrite } {
+    if sound_hash == 0u64 || volume <= 0.0f32 { return }
+    let fl: u16 = wire.SOUND_HAS_SOURCE | ((marrow.SOUND_SOURCE_BLOCKS.to_u16()) << wire.SOUND_SOURCE_SHIFT)
+    let p: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 0.5f64, y: pos.y.to_f64() + 0.5f64, z: pos.z.to_f64() + 0.5f64 }
+    marrow.WorldWrite.play_sound(sound_hash, 0u64, pos.dim, p, volume, pitch, fl)
+}
+
+/// Registers dynamic `PortBus` endpoints (item, fluid, energy) for a router at `pos`.
+pub fn router_register_ports(pos: DimPos) needs { marrow.WorldWrite } {
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64) {
+        let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_FLAG_DYNAMIC)
+    }
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 1_000_000i64) {
+        let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_FLAG_DYNAMIC)
+    }
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, 1_000_000_000i64) {
+        let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_FLAG_DYNAMIC)
+    }
+}
+
+/// Unregisters all `PortBus` endpoints for a router at `pos`.
+pub fn router_unregister_ports(pos: DimPos) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+}
+
+/// Syncs `r`'s `active` / `can_emit` / `facing` world `BlockState`.
+pub fn router_sync_blockstate(mut rc: RegistryCache, r: RouterNode) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !is_pos_loaded(r.pos) { return }
+    let sid: u32 = rc.resolve_state(r.state_string())
+    if sid != 0u32 {
+        let cur: u32 = marrow.WorldRead.get_block(r.pos.dim, r.pos.x, r.pos.y, r.pos.z)
+        if cur != sid && cur != 0u32 && cur != marrow.BLOCK_UNLOADED {
+            let _ = marrow.WorldWrite.set_block_flags(
+                r.pos.dim, r.pos.x, r.pos.y, r.pos.z, sid,
+                marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS,
+            )
+        }
+    }
+}
+
+/// Syncs `r`'s comparator analog output if changed.
+pub fn router_sync_comparator(mut r: RouterNode) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let lvl: u8 = if r.buffer.is_empty() {
+        0u8
+    } else {
+        let ms: i32 = query_max_stack(r.buffer.item_hash, r.buffer.meta_id)
+        comparator_for_slot(r.buffer.count, ms)
+    }
+    if lvl != r.last_comparator {
+        r.last_comparator = lvl
+        marrow.WorldWrite.comparator_set(r.pos.dim, r.pos.x, r.pos.y, r.pos.z, lvl)
+    }
+}
+
+/// Reads incoming redstone power (`0..=15`) at `pos` synchronously across all 6 neighbors
+/// (combined with mirrored `redstone_get` for `SimHost` and cached strong-power updates).
+pub fn read_incoming_redstone(pos: DimPos) -> i32 needs { marrow.WorldRead } {
+    let best: u8 = marrow.WorldRead.redstone_get(pos.dim, pos.x, pos.y, pos.z)
+    let f: u8 = 0u8
+    while f < 6u8 {
+        let nb: DimPos = dpos_step(pos, f, 1i32)
+        let (wk, st): (u8, u8) = marrow.WorldRead.redstone_signal(nb.dim, nb.x, nb.y, nb.z, dir_opposite(f))
+        if wk > best { best = wk }
+        if st > best { best = st }
+        if best >= 15u8 { return 15i32 }
+        f += 1u8
+    }
+    best.to_i32()
+}
+
+/// Applies server-side `set_block_imitate` (and `redstone_block` signal) for a `TemplateFrameNode`.
+pub fn apply_frame_imitate(mut rc: RegistryCache, tf: TemplateFrameNode) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if tf.camo_state.is_empty() {
+        let _ = marrow.WorldWrite.set_block_imitate(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, 0u32, 0.0f32, 0u32)
+        marrow.WorldWrite.redstone_set_sided(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, [0u8; 6], [0u8; 6])
+        return
+    }
+    let sid: u32 = rc.resolve_state(tf.camo_state)
+    if sid != 0u32 {
+        let fl: u32 = marrow.IMITATE_CLONE_ITEM | (if tf.extended_mimic { marrow.IMITATE_DESTROY_PROGRESS } else { 0u32 })
+        let _ = marrow.WorldWrite.set_block_imitate(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, sid, 0.0f32, fl)
+    }
+    if tf.extended_mimic && state_base_id(tf.camo_state) == "minecraft:redstone_block" {
+        marrow.WorldWrite.redstone_set_sided(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, [15u8; 6], [0u8; 6])
+    } else {
+        marrow.WorldWrite.redstone_set_sided(tf.pos.dim, tf.pos.x, tf.pos.y, tf.pos.z, [0u8; 6], [0u8; 6])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Item / Fluid / Energy Target Adapters
+// (Note: the currently executing `RouterNode` is temporarily removed from
+// `w.routers` during its tick, so any `w.routers.contains(pos)` is a sibling
+// router and is accessed directly with zero re-entrant `StateLease` deadlock!)
+// ---------------------------------------------------------------------------
+
+/// Resolves the registered `PortBus` face (`face` or `prim.FACE_NONE`) at `(pos, face, domain)`.
+/// Note: `port_be_bridge.blood` uses `fallback_face_none = false` on `port_insert`/`port_extract`,
+/// so callers must pass `prim.FACE_NONE` when targeting an unsided dynamic endpoint (e.g. `storagedrawers`).
+priv fn port_insert_fb(pos: DimPos, face: u8, domain: u64, res_hash: u64, meta_id: u32, amount: i64, simulate: bool) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let m: i64 = marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, face, domain, res_hash, meta_id, amount, simulate)
+    if m > 0i64 || face == prim.FACE_NONE { return m }
+    marrow.WorldWrite.port_insert(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, domain, res_hash, meta_id, amount, simulate)
+}
+
+priv fn port_extract_fb(pos: DimPos, face: u8, domain: u64, res_hash: u64, meta_id: u32, amount: i64, simulate: bool) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let m: i64 = marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, face, domain, res_hash, meta_id, amount, simulate)
+    if m > 0i64 || face == prim.FACE_NONE { return m }
+    marrow.WorldWrite.port_extract(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, domain, res_hash, meta_id, amount, simulate)
+}
+
+/// Checks whether a foreign `PortBus` endpoint exists at `(pos, face, domain)`.
+priv fn has_port_endpoint(pos: DimPos, face: u8, domain: u64) -> bool needs { marrow.WorldRead } {
+    let buf: [marrow.PortSlotView; 1] = [marrow.PortSlotView { resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32 }]
+    if marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, face, domain, 0u32, mut buf) > 0u32 {
+        return true
+    }
+    if face <= 5u8 {
+        let from: DimPos = dpos_step(pos, face, 1i32)
+        let pv: marrow.PortView = marrow.WorldRead.port_query_neighbor(from.dim, from.x, from.y, from.z, dir_opposite(face), domain)
+        if marrow.port_view_is_present(pv) { return true }
+    }
+    false
+}
+
+/// Returns `true` when `(pos, face)` exposes an item inventory (sibling router, `PortBus`, or vanilla container).
+pub fn has_item_inventory(w: MrWorld, self_pos: DimPos, pos: DimPos, face: u8) -> bool needs { marrow.WorldRead } {
+    if pos == self_pos { return false }
+    if !is_pos_loaded(pos) { return false }
+    if w.routers.contains(pos) { return true }
+    if has_port_endpoint(pos, face, marrow.PORT_DOMAIN_ITEM) { return true }
+    let lt: [u8; 1] = [0u8; 1]
+    if marrow.WorldRead.container_info(pos.dim, pos.x, pos.y, pos.z, 0u32, mut lt) is .Some(ci) {
+        return ci.slot_count > 0u32
+    }
+    marrow.WorldRead.port_slot_count(pos.dim, pos.x, pos.y, pos.z, face) > 0u32
+}
+
+/// Returns `true` when `(pos, face)` exposes a fluid handler (sibling router or `PortBus`).
+pub fn has_fluid_handler(w: MrWorld, ids: IdCache, self_pos: DimPos, pos: DimPos, face: u8) -> bool needs { marrow.WorldRead } {
+    if pos == self_pos || !is_pos_loaded(pos) { return false }
+    if w.routers.get_view(pos) is .Some(other) {
+        return inspect_item_fluid(ids, other.buffer).is_some()
+    }
+    has_port_endpoint(pos, face, marrow.PORT_DOMAIN_FLUID)
+}
+
+/// Returns `true` when `(pos, face)` exposes an energy handler (sibling router with cap > 0 or `PortBus`).
+pub fn has_energy_handler(w: MrWorld, self_pos: DimPos, pos: DimPos, face: u8) -> bool needs { marrow.WorldRead } {
+    if pos == self_pos || !is_pos_loaded(pos) { return false }
+    if w.routers.get_view(pos) is .Some(other) {
+        return other.energy_cap > 0i64
+    }
+    has_port_endpoint(pos, face, marrow.PORT_DOMAIN_ENERGY)
+}
+
+/// Lists up to `max_slots` item stacks in `(pos, face)` (for `Bulk Item Filter` merge/load & inspection).
+pub fn snapshot_target_items(w: MrWorld, self_pos: DimPos, pos: DimPos, face: u8, max_slots: u32) -> Vec<SavedStack> needs { marrow.WorldRead } {
+    let out: Vec<SavedStack> = Vec.new<SavedStack>()
+    if pos == self_pos || !is_pos_loaded(pos) { return out }
+    if w.routers.get_view(pos) is .Some(other) {
+        out.push(other.buffer.clone_stack())
+        return out
+    }
+    let pbuf: [marrow.PortSlotView; 64] = [marrow.PortSlotView { resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32 }; 64]
+    let ptotal: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, 0u32, mut pbuf)
+    if ptotal > 0u32 {
+        let lim: u32 = if ptotal < max_slots { ptotal } else { max_slots }
+        let start: u32 = 0u32
+        while start < lim {
+            if start > 0u32 {
+                let _ = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, start, mut pbuf)
+            }
+            let chunk: u32 = if lim - start < 64u32 { lim - start } else { 64u32 }
+            let i: u64 = 0u64
+            while i < chunk.to_u64() {
+                let sv: marrow.PortSlotView = pbuf[i]
+                if sv.resource_hash != 0u64 && sv.amount > 0i64 {
+                    out.push(saved_from_live(make_stack_handle(sv.resource_hash, clamp_i64(sv.amount, 1i64, 99i64), sv.meta_id)))
+                } else {
+                    out.push(SavedStack.empty())
+                }
+                i += 1u64
+            }
+            start += chunk
+        }
+        return out
+    }
+    let lt: [u8; 1] = [0u8; 1]
+    let sc: u32 = match marrow.WorldRead.container_info(pos.dim, pos.x, pos.y, pos.z, 0u32, mut lt) {
+        .Some(ci) => ci.slot_count,
+        .None => 0u32,
+    }
+    let lim: u32 = if sc < max_slots { sc } else { max_slots }
+    let s: u32 = 0u32
+    while s < lim {
+        let sh: marrow.StackHandle = marrow.WorldRead.container_slot_get(pos.dim, pos.x, pos.y, pos.z, s.to_u16())
+        out.push(saved_from_live(sh))
+        s += 1u32
+    }
+    out
+}
+
+/// Counts items matching `probe` in `(pos, face)` up to `limit` (for Regulator Augment).
+priv fn count_target_items(w: MrWorld, self_pos: DimPos, pos: DimPos, face: u8, probe: SavedStack, ignore_damage: bool, limit: i32) -> i32 needs { marrow.WorldRead } {
+    if pos == self_pos || probe.is_empty() || !is_pos_loaded(pos) { return 0i32 }
+    let (pd, pm): (u32, u32) = if ignore_damage { (0u32, 0u32) } else { query_damage(probe) }
+    if w.routers.get_view(pos) is .Some(other) {
+        if !other.buffer.is_empty() && other.buffer.item_hash == probe.item_hash {
+            if ignore_damage || pm == 0u32 { return other.buffer.count }
+            let (od, _): (u32, u32) = query_damage(other.buffer)
+            if od == pd { return other.buffer.count }
+        }
+        return 0i32
+    }
+    let total: i64 = 0i64
+    let pbuf: [marrow.PortSlotView; 64] = [marrow.PortSlotView { resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32 }; 64]
+    let ptotal: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, 0u32, mut pbuf)
+    if ptotal > 0u32 {
+        let lim: u32 = if ptotal > 256u32 { 256u32 } else { ptotal }
+        let start: u32 = 0u32
+        while start < lim && total < limit.to_i64() {
+            if start > 0u32 {
+                let _ = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, start, mut pbuf)
+            }
+            let chunk: u32 = if lim - start < 64u32 { lim - start } else { 64u32 }
+            let i: u64 = 0u64
+            while i < chunk.to_u64() {
+                let sv: marrow.PortSlotView = pbuf[i]
+                if sv.resource_hash == probe.item_hash && sv.amount > 0i64 {
+                    total += sv.amount
+                    if total >= limit.to_i64() { break }
+                }
+                i += 1u64
+            }
+            start += chunk
+        }
+        return clamp_i64(total, 0i64, 1_000_000i64).to_i32()
+    }
+    let lt: [u8; 1] = [0u8; 1]
+    let sc: u32 = match marrow.WorldRead.container_info(pos.dim, pos.x, pos.y, pos.z, 0u32, mut lt) {
+        .Some(ci) => if ci.slot_count > 256u32 { 256u32 } else { ci.slot_count },
+        .None => 0u32,
+    }
+    let s: u32 = 0u32
+    while s < sc && total < limit.to_i64() {
+        let sh: marrow.StackHandle = marrow.WorldRead.container_slot_get(pos.dim, pos.x, pos.y, pos.z, s.to_u16())
+        if !marrow.stack_handle_is_empty(sh) && sh.key.bits == probe.item_hash {
+            let ok: bool = if ignore_damage || pm == 0u32 {
+                true
+            } else {
+                let mid: u32 = stack_meta_id(sh)
+                match marrow.WorldRead.item_details_for(sh.key.bits, mid) {
+                    .Some(det) => det.damage == pd,
+                    .None => true,
+                }
+            }
+            if ok { total += sh.amount }
+        }
+        s += 1u32
+    }
+    clamp_i64(total, 0i64, 1_000_000i64).to_i32()
+}
+
+/// Inserts up to `amount` of `stack` into `(pos, face)`. Returns exact count inserted.
+priv fn target_item_insert(
+    mut w: MrWorld,
+    self_pos: DimPos,
+    pos: DimPos,
+    face: u8,
+    mut stack: SavedStack,
+    amount: i32,
+    simulate: bool,
+) -> i32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if pos == self_pos || stack.is_empty() || amount <= 0i32 || !is_pos_loaded(pos) { return 0i32 }
+    let want: i32 = if amount < stack.count { amount } else { stack.count }
+    if w.routers.remove(pos) is .Some(other) {
+        let ms: i32 = query_max_stack(stack.item_hash, stack.meta_id)
+        let moved: i32 = router_buffer_insert(mut other, stack.with_count(want), ms, simulate)
+        if moved > 0i32 && !simulate {
+            router_sync_comparator(mut other)
+            w.dirty = true
+        }
+        let _ = w.routers.insert(pos, move other)
+        return moved
+    }
+    let live: marrow.StackHandle = saved_to_live(mut stack)
+    let mid: u32 = stack_meta_id(live)
+    if mid == marrow.META_ID_INVALID { return 0i32 }
+    // Try cross-mod PortBus first (e.g. Storage Drawers).
+    if has_port_endpoint(pos, face, marrow.PORT_DOMAIN_ITEM) {
+        let moved: i64 = port_insert_fb(pos, face, marrow.PORT_DOMAIN_ITEM, stack.item_hash, mid, want.to_i64(), simulate)
+        return clamp_i64(moved, 0i64, want.to_i64()).to_i32()
+    }
+    // Fall through to vanilla container (enforces WorldlyContainer face rules & unopened loot safety).
+    let tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+        pos.dim, pos.x, pos.y, pos.z, face, marrow.STORAGE_SLOT_ANY,
+        stack.item_hash, mid, want.to_i64(), 0u16, simulate,
+    )
+    clamp_i64(tr.moved, 0i64, want.to_i64()).to_i32()
+}
+
+/// Pulls up to `max_take` matching items from `(pos, face)` into `r.buffer`.
+/// Returns the extracted `SavedStack` (empty if nothing moved).
+priv fn target_item_pull_into_router(
+    mut w: MrWorld,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    mut r: RouterNode,
+    mod_idx: u64,
+    mk: ModuleKind,
+    md: ModuleData,
+    pos: DimPos,
+    face: u8,
+    simulate: bool,
+) -> SavedStack needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if pos == r.pos || !is_pos_loaded(pos) { return SavedStack.empty() }
+    let buf_ms: i32 = if r.buffer.is_empty() { 99i32 } else { query_max_stack(r.buffer.item_hash, r.buffer.meta_id) }
+    if !r.buffer.is_empty() && r.buffer.count >= buf_ms { return SavedStack.empty() }
+    let ipt: i32 = md.effective_ipt(ids, r.items_per_tick)
+    let reg: i32 = md.effective_regulator(ids)
+
+    // 1. Sibling Modular Router.
+    if w.routers.remove(pos) is .Some(other) {
+        let res: SavedStack = SavedStack.empty()
+        if !other.buffer.is_empty()
+            && (r.buffer.is_empty() || saved_same_item_and_meta(r.buffer, other.buffer))
+            && filter_test_item(mut rc, ids, mk, md, other.buffer) {
+            let avail: i32 = other.buffer.count - reg
+            if avail > 0i32 {
+                let ms: i32 = query_max_stack(other.buffer.item_hash, other.buffer.meta_id)
+                let space: i32 = if r.buffer.is_empty() { ms } else { ms - r.buffer.count }
+                let want: i32 = clamp_i32(ipt, 0i32, if avail < space { avail } else { space })
+                if want > 0i32 {
+                    let taken: SavedStack = router_buffer_extract(mut other, want, simulate)
+                    if !taken.is_empty() {
+                        if !simulate {
+                            let _ = router_buffer_insert(mut r, taken, ms, false)
+                            router_sync_comparator(mut other)
+                            w.dirty = true
+                        }
+                        res = taken
+                    }
+                }
+            }
+        }
+        let _ = w.routers.insert(pos, move other)
+        return res
+    }
+
+    // 2. Cross-mod PortBus endpoint (e.g. Storage Drawers).
+    let pbuf: [marrow.PortSlotView; 64] = [marrow.PortSlotView { resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32 }; 64]
+    let ptotal: u32 = marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ITEM, 0u32, mut pbuf)
+    if ptotal > 0u32 {
+        let lim: u32 = if ptotal > 64u32 { 64u32 } else { ptotal }
+        let start_off: u32 = r.mod_last_slot[mod_idx] % lim
+        let step: u32 = 0u32
+        while step < lim {
+            let si: u32 = (start_off + step) % lim
+            let sv: marrow.PortSlotView = pbuf[si.to_u64()]
+            if sv.resource_hash != 0u64 && sv.amount > 0i64 {
+                let cand: SavedStack = saved_from_live(make_stack_handle(sv.resource_hash, 1i64, sv.meta_id))
+                if (r.buffer.is_empty() || saved_same_item_and_meta(r.buffer, cand))
+                    && filter_test_item(mut rc, ids, mk, md, cand) {
+                    let ms: i32 = query_max_stack(sv.resource_hash, sv.meta_id)
+                    let space: i32 = if r.buffer.is_empty() { ms } else { ms - r.buffer.count }
+                    let want: i32 = if ipt < space { ipt } else { space }
+                    if reg > 0i32 {
+                        let have: i32 = count_target_items(w, r.pos, pos, face, cand, !md.params.flags.match_damage, reg + want)
+                        let allow: i32 = have - reg
+                        if allow < want { want = allow }
+                    }
+                    if want > 0i32 {
+                        let moved: i64 = port_extract_fb(pos, face, marrow.PORT_DOMAIN_ITEM, sv.resource_hash, sv.meta_id, want.to_i64(), simulate)
+                        if moved > 0i64 {
+                            let m32: i32 = clamp_i64(moved, 1i64, want.to_i64()).to_i32()
+                            let out: SavedStack = cand.with_count(m32)
+                            if !simulate {
+                                let _ = router_buffer_insert(mut r, out, ms, false)
+                                r.mod_last_slot[mod_idx] = si
+                            }
+                            return out
+                        }
+                    }
+                }
+            }
+            step += 1u32
+        }
+        return SavedStack.empty()
+    }
+
+    // 3. Vanilla container.
+    let lt: [u8; 1] = [0u8; 1]
+    let sc: u32 = match marrow.WorldRead.container_info(pos.dim, pos.x, pos.y, pos.z, 0u32, mut lt) {
+        .Some(ci) => if ci.slot_count > 256u32 { 256u32 } else { ci.slot_count },
+        .None => 0u32,
+    }
+    if sc == 0u32 { return SavedStack.empty() }
+    let start_off: u32 = r.mod_last_slot[mod_idx] % sc
+    let step: u32 = 0u32
+    let pulled_total: i32 = 0i32
+    let pulled_proto: SavedStack = SavedStack.empty()
+    let remaining_want: i32 = ipt
+    while step < sc && remaining_want > 0i32 {
+        let si: u32 = (start_off + step) % sc
+        let sh: marrow.StackHandle = marrow.WorldRead.container_slot_get(pos.dim, pos.x, pos.y, pos.z, si.to_u16())
+        if !marrow.stack_handle_is_empty(sh) {
+            let cand: SavedStack = saved_from_live(sh)
+            let matches_buf: bool = if !pulled_proto.is_empty() {
+                saved_same_item_and_meta(pulled_proto, cand)
+            } else {
+                r.buffer.is_empty() || saved_same_item_and_meta(r.buffer, cand)
+            }
+            if matches_buf && filter_test_item(mut rc, ids, mk, md, cand) {
+                let mid: u32 = stack_meta_id(sh)
+                let ms: i32 = query_max_stack(cand.item_hash, mid)
+                let space: i32 = if r.buffer.is_empty() { ms } else { ms - r.buffer.count }
+                let want: i32 = if remaining_want < space { remaining_want } else { space }
+                if reg > 0i32 && pulled_proto.is_empty() {
+                    let have: i32 = count_target_items(w, r.pos, pos, face, cand, !md.params.flags.match_damage, reg + want)
+                    let allow: i32 = have - reg
+                    if allow <= 0i32 { step += 1u32; continue }
+                    if allow < want { want = allow }
+                    remaining_want = want
+                }
+                if want > 0i32 {
+                    let tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+                        pos.dim, pos.x, pos.y, pos.z, face, si.to_u16(),
+                        cand.item_hash, mid, -(want.to_i64()), 0u16, simulate,
+                    )
+                    let got: i64 = -tr.moved
+                    if got > 0i64 {
+                        let m32: i32 = clamp_i64(got, 1i64, want.to_i64()).to_i32()
+                        if simulate { return cand.with_count(m32) }
+                        let _ = router_buffer_insert(mut r, cand.with_count(m32), ms, false)
+                        if pulled_proto.is_empty() { pulled_proto = cand.with_count(1i32) }
+                        pulled_total += m32
+                        remaining_want -= m32
+                        r.mod_last_slot[mod_idx] = if m32 >= cand.count { (si + 1u32) % sc } else { si }
+                    }
+                }
+            }
+        }
+        step += 1u32
+    }
+    if pulled_total > 0i32 { pulled_proto.with_count(pulled_total) } else { SavedStack.empty() }
+}
+
+/// Inserts up to `amount` FE into `(pos, face)`. Returns exact FE moved.
+priv fn target_energy_insert(mut w: MrWorld, ids: IdCache, self_pos: DimPos, pos: DimPos, face: u8, amount: i64) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if pos == self_pos || amount <= 0i64 || !is_pos_loaded(pos) { return 0i64 }
+    if w.routers.remove(pos) is .Some(other) {
+        let moved: i64 = router_energy_insert(mut other, amount, true, false)
+        if moved > 0i64 { w.dirty = true }
+        let _ = w.routers.insert(pos, move other)
+        return moved
+    }
+    let m: i64 = port_insert_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, ids.energy_fe, 0u32, amount, false)
+    if m > 0i64 { return m }
+    port_insert_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, 0u64, 0u32, amount, false)
+}
+
+/// Extracts up to `amount` FE from `(pos, face)`. Returns exact FE moved.
+priv fn target_energy_extract(mut w: MrWorld, ids: IdCache, self_pos: DimPos, pos: DimPos, face: u8, amount: i64) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if pos == self_pos || amount <= 0i64 || !is_pos_loaded(pos) { return 0i64 }
+    if w.routers.remove(pos) is .Some(other) {
+        let moved: i64 = router_energy_extract(mut other, amount, true, false)
+        if moved > 0i64 { w.dirty = true }
+        let _ = w.routers.insert(pos, move other)
+        return moved
+    }
+    let m: i64 = port_extract_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, ids.energy_fe, 0u32, amount, false)
+    if m > 0i64 { return m }
+    port_extract_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, 0u64, 0u32, amount, false)
+}
+
+// ---------------------------------------------------------------------------
+// Module Helpers & All 22 Executors
+// ---------------------------------------------------------------------------
+
+priv fn make_beam(r: RouterNode, dst: DimPos, rgba: u32, item_hash: u64, count: i32, reversed: bool, fade: bool) -> BeamEvent {
+    let dur: u16 = clamp_i32(r.tick_rate, 6i32, 20i32).to_u16()
+    BeamEvent {
+        dim: r.pos.dim,
+        src: r.pos,
+        dst: dst,
+        rgba: rgba,
+        item_hash: item_hash,
+        item_count: clamp_i32(count, 0i32, 64i32).to_u8(),
+        reversed: reversed,
+        fade: fade,
+        duration: dur,
+    }
+}
+
+priv fn is_target_in_range(cfg: MrConfig, r: RouterNode, mk: ModuleKind, range: i32, t: ModuleTarget) -> bool needs { marrow.WorldRead } {
+    if !module_is_range_limited(mk) {
+        let rd: str = read_dim_name(r.pos.dim)
+        let td: str = read_dim_name(t.pos.dim)
+        return !cfg.is_dim_blacklisted(rd) && !cfg.is_dim_blacklisted(td)
+    }
+    if t.pos.dim != r.pos.dim { return false }
+    let r64: i64 = range.to_i64()
+    dpos_dist_sq(r.pos, t.pos) <= r64 * r64
+}
+
+priv fn valid_targets_sorted(cfg: MrConfig, r: RouterNode, mk: ModuleKind, range: i32, md: ModuleData, sort_by_dist: bool) -> Vec<ModuleTarget> needs { marrow.WorldRead } {
+    let out: Vec<ModuleTarget> = Vec.new<ModuleTarget>()
+    let i: u64 = 0u64
+    while i < md.targets.len() {
+        if is_target_in_range(cfg, r, mk, range, md.targets[i]) {
+            out.push(md.targets[i].clone_tgt())
+        }
+        i += 1u64
+    }
+    if sort_by_dist && out.len() > 1u64 {
+        // Insertion sort (at most 8 targets).
+        let a: u64 = 1u64
+        while a < out.len() {
+            let b: u64 = a
+            while b > 0u64 && dpos_dist_sq(r.pos, out[b].pos) < dpos_dist_sq(r.pos, out[b - 1u64].pos) {
+                let tmp: ModuleTarget = out[b].clone_tgt()
+                out[b] = out[b - 1u64].clone_tgt()
+                out[b - 1u64] = tmp
+                b -= 1u64
+            }
+            a += 1u64
+        }
+    }
+    out
+}
+
+/// Computes the effective target for a module inside `r` (also used by Bulk Item Filter Merge/Load).
+pub fn resolve_effective_item_target(
+    w: MrWorld,
+    ids: IdCache,
+    cfg: MrConfig,
+    r: RouterNode,
+    mk: ModuleKind,
+    md: ModuleData,
+) -> Option<ModuleTarget> needs { marrow.WorldRead } {
+    let range: i32 = md.effective_range(ids, cfg, mk)
+    if module_is_targeted(mk) {
+        let ts: Vec<ModuleTarget> = valid_targets_sorted(cfg, r, mk, range, md, false)
+        if ts.is_empty() { return .None }
+        return .Some(ts[0u64].clone_tgt())
+    }
+    if module_is_directional(mk) && md.params.facing == .None { return .None }
+    let abs_dir: u8 = rel_dir_to_abs(md.params.facing, r.facing)
+    let opp: u8 = dir_opposite(abs_dir)
+    if mk == .Sender1 {
+        let step: i32 = 1i32
+        while step <= range {
+            let p: DimPos = dpos_step(r.pos, abs_dir, step)
+            if !is_pos_loaded(p) { return .None }
+            if has_item_inventory(w, r.pos, p, opp) {
+                return .Some(ModuleTarget { pos: p, face: opp, label: "" })
+            }
+            let sid: u32 = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+            let bf: marrow.BlockFacts = query_block_facts(sid)
+            let solid_side: bool = marrow.block_face_sturdy(bf.flags, abs_dir)
+            let solid_render: bool = (bf.flags & marrow.BLOCK_SOLID_RENDER) != 0u32
+            if solid_side && solid_render { return .None }
+            step += 1i32
+        }
+        return .None
+    }
+    .Some(ModuleTarget { pos: dpos_step(r.pos, abs_dir, 1i32), face: opp, label: "" })
+}
+
+priv fn is_reg_ok(r: RouterNode, reg: i32, inbound: bool) -> bool {
+    if reg <= 0i32 { return true }
+    let cnt: i32 = if r.buffer.is_empty() { 0i32 } else { r.buffer.count }
+    if inbound { reg > cnt } else { reg < cnt }
+}
+
+priv fn send_buffer_to_target(
+    mut w: MrWorld,
+    ids: IdCache,
+    mut r: RouterNode,
+    md: ModuleData,
+    tgt: ModuleTarget,
+) -> i32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if r.buffer.is_empty() { return 0i32 }
+    let n_send: i32 = md.effective_ipt(ids, r.items_per_tick)
+    if n_send > r.buffer.count { n_send = r.buffer.count }
+    let reg: i32 = md.effective_regulator(ids)
+    if reg > 0i32 {
+        let existing: i32 = count_target_items(w, r.pos, tgt.pos, tgt.face, r.buffer, !md.params.flags.match_damage, reg)
+        let allow: i32 = reg - existing
+        if allow <= 0i32 { return 0i32 }
+        if allow < n_send { n_send = allow }
+    }
+    let copy: SavedStack = r.buffer.clone_stack()
+    let sent: i32 = target_item_insert(mut w, r.pos, tgt.pos, tgt.face, mut copy, n_send, false)
+    if sent > 0i32 {
+        let _ = router_buffer_extract(mut r, sent, false)
+    }
+    sent
+}
+
+/// Computes Flinger launch velocity `(vx, vy, vz)` matching upstream `CompiledFlingerModule`.
+@budget(max_heap_allocs: 0)
+pub fn flinger_velocity(router_facing: u8, rel: RelativeDir, speed: f32, pitch: f32, yaw: f32) -> marrow.Vec3d {
+    let abs_dir: u8 = rel_dir_to_abs(rel, router_facing)
+    let base_pitch: f64 = if rel == .Up { 90.0f64 } else if rel == .Down { -90.0f64 } else { 0.0f64 }
+    let yaw_dir: u8 = if rel == .Up || rel == .Down { router_facing } else { abs_dir }
+    let base_yaw: f64 = match yaw_dir {
+        5u8 => 0.0f64,   // EAST
+        2u8 => 90.0f64,  // NORTH
+        4u8 => 180.0f64, // WEST
+        3u8 => 270.0f64, // SOUTH
+        _ => 0.0f64,
+    }
+    let d2r: f64 = 0.017453292519943295f64
+    let yr: f64 = (base_yaw + yaw.to_f64()) * d2r
+    let pr: f64 = (base_pitch + pitch.to_f64()) * d2r
+    let sp: f64 = speed.to_f64()
+    let cp: f64 = std.f64.cos(pr)
+    marrow.Vec3d {
+        x: std.f64.cos(yr) * cp * sp,
+        y: std.f64.sin(pr) * sp,
+        z: -(std.f64.sin(yr) * cp) * sp,
+    }
+}
+
+/// Evaluates whether an Extruder (Mk1 or Mk2) should extend (matches upstream `shouldExtend`).
+@budget(max_heap_allocs: 0)
+pub fn extruder_should_extend(rs: RedstoneMode, power: i32) -> bool {
+    match rs {
+        .Always => power > 0i32,
+        .High => power == 15i32,
+        .Low => power == 0i32,
+        _ => false,
+    }
+}
+
+priv fn try_push_entities(ids: IdCache, cfg: MrConfig, pos: DimPos, dir: u8, pushing_augs: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !cfg.extruder_push_entities { return }
+    let (dx, dy, dz): (i32, i32, i32) = dir_step(dir)
+    let strength: f32 = EXTRUDER_BASE_PUSH + pushing_augs.to_f32() * EXTRUDER_AUGMENT_PUSH
+    let vx: f32 = dx.to_f32() * strength
+    let vy: f32 = dy.to_f32() * strength
+    let vz: f32 = dz.to_f32() * strength
+    let mn: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }
+    let mx: marrow.Vec3d = marrow.Vec3d { x: pos.x.to_f64() + 1.0f64, y: pos.y.to_f64() + 1.0f64, z: pos.z.to_f64() + 1.0f64 }
+    let eids: [ai.EntityId; 32] = [ai.ENTITY_NULL; 32]
+    let n: u32 = marrow.WorldRead.entity_query_box(pos.dim, mn, mx, mut eids)
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 32u64 {
+        let eid: ai.EntityId = eids[i]
+        if marrow.WorldRead.entity_get(eid) is .Some(info) {
+            if info.type_hash == ids.ent_player {
+                if marrow.WorldRead.entity_uuid(eid) is .Some((hi, lo)) {
+                    let pid: u32 = find_online_player_by_uuid(Uuid128 { hi: hi, lo: lo })
+                    if pid != 0u32 {
+                        let _ = marrow.player_set_velocity(pid, vx, vy, vz)
+                    }
+                }
+            } else {
+                let _ = marrow.WorldWrite.entity_set_velocity(eid, vx, vy, vz)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Attempts to place `to_place` as a block at `pos` facing `dir`.
+/// Returns placed `state_id` (`0` on refusal/failure).
+/// Fails closed on foreign stateful `BlockItem`s (container/BE data/custom name) pending `GAP-MR-01`.
+priv fn try_place_saved_block(
+    mut w: MrWorld,
+    ids: IdCache,
+    owner: OwnerInfo,
+    to_place: SavedStack,
+    pos: DimPos,
+    dir: u8,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if to_place.is_empty() { return 0u32 }
+    let (ok, owner_pid): (bool, u32) = check_router_world_perm(owner, pos)
+    if !ok { return 0u32 }
+    // Protect foreign stateful items (e.g. filled shulker boxes, renamed chests) from losing MCP1.
+    if to_place.has_meta() && to_place.item_hash != ids.router {
+        if marrow.WorldRead.item_details_for(to_place.item_hash, to_place.meta_id) is .Some(det) {
+            let risky: u32 = marrow.ITEM_FLAG_HAS_CONTAINER | marrow.ITEM_FLAG_HAS_BLOCK_ENTITY_DATA
+                | marrow.ITEM_FLAG_HAS_LOOT_TABLE | marrow.ITEM_FLAG_CUSTOM_NAME | marrow.ITEM_FLAG_HAS_OTHER
+            if (det.flags & risky) != 0u32 { return 0u32 }
+        } else if !to_place.mcp1.is_empty() {
+            return 0u32
+        }
+    }
+    let .Some(sid) = marrow.WorldRead.block_placement_state(
+        0u32, pos.dim, pos.x, pos.y, pos.z, dir, 0.5f32, 0.5f32, 0.5f32, to_place.item_hash,
+    ) else { return 0u32 }
+    if !marrow.WorldWrite.place_block_as(owner_pid, pos.dim, pos.x, pos.y, pos.z, sid, to_place.item_hash) {
+        return 0u32
+    }
+    // If we placed one of our own Modular Routers, restore its saved data!
+    if to_place.item_hash == ids.router {
+        let rf: u8 = if dir >= 2u8 && dir <= 5u8 { dir_opposite(dir) } else { DIR_NORTH }
+        let nr: RouterNode = RouterNode.new(pos, rf)
+        nr.owner = owner.clone_info()
+        if read_router_from_mcp1(to_place.mcp1.view_of()) is .Some(sd) {
+            router_apply_saved(mut nr, sd)
+        }
+        router_register_ports(pos)
+        nr.ports_registered = true
+        let _ = w.routers.insert(pos, move nr)
+        w.dirty = true
+    }
+    sid
+}
+
+/// Replaces a single `key=old` property inside a canonical block-state string `ns:path[k=v,...]`.
+pub fn state_with_prop(state_name: str, prop: str, val: str) -> str {
+    let needle: str = "${prop}="
+    let br: u64 = try { state_name.find("[")? } catch { NotFound { .. } => return "" }
+    let idx: u64 = try { state_name.find_from(needle, br)? } catch { NotFound { .. } => return "" }
+    let prev: u8 = state_name.byte(idx - 1u64)
+    if prev != '[' && prev != ',' { return "" }
+    let vstart: u64 = idx + needle.len()
+    let vend: u64 = vstart
+    while vend < state_name.len() {
+        let ch: u8 = state_name.byte(vend)
+        if ch == ',' || ch == ']' { break }
+        vend += 1u64
+    }
+    let out: str = state_name[0u64..vstart].clone()
+    out.push(val)
+    out.push(state_name[vend..state_name.len()])
+    out
+}
+
+/// Resolves the oriented camouflage block-state string for an Extruder Mk2 template block.
+priv fn orient_template_camo(mut rc: RegistryCache, item_hash: u64, facing: u8, router_facing: u8) -> str needs { marrow.WorldRead } {
+    let .Some(def_sid) = marrow.WorldRead.item_to_block(item_hash) else { return "" }
+    let base_name: str = read_block_state_name(def_sid)
+    if base_name.is_empty() { return "" }
+    let axis: str = if facing == DIR_UP || facing == DIR_DOWN { "y" } else if facing == DIR_WEST || facing == DIR_EAST { "x" } else { "z" }
+    let try_axis: str = state_with_prop(base_name, "axis", axis)
+    if !try_axis.is_empty() && rc.resolve_state(try_axis) != 0u32 { return try_axis }
+    let try_f6: str = state_with_prop(base_name, "facing", dir_name(facing))
+    if !try_f6.is_empty() && rc.resolve_state(try_f6) != 0u32 { return try_f6 }
+    let hf: u8 = if facing == DIR_UP || facing == DIR_DOWN { router_facing } else { facing }
+    let try_fh: str = state_with_prop(base_name, "facing", dir_name(hf))
+    if !try_fh.is_empty() && rc.resolve_state(try_fh) != 0u32 { return try_fh }
+    base_name
+}
+
+/// Expands Extruder Mk2's 9 ghost template slots into a flat list of `item_hash` entries up to `range`.
+pub fn expand_ex2_template(md: ModuleData, range: i32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let cap: u64 = clamp_i32(range, 0i32, 128i32).to_u64()
+    let i: u64 = 0u64
+    while i < md.template.len() && out.len() < cap {
+        if !md.template[i].is_empty() {
+            let k: i32 = 0i32
+            while k < md.template[i].count && out.len() < cap {
+                out.push(md.template[i].item_hash)
+                k += 1i32
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn exec_fluid_module(
+    mut w: MrWorld,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    mut r: RouterNode,
+    md: ModuleData,
+    tgt: ModuleTarget,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if inspect_item_fluid(ids, r.buffer).is_none() { return false }
+    if !is_pos_loaded(tgt.pos) { return false }
+    let dir: TransferDir = md.params.fluid_dir
+    let max_xf: i32 = if md.params.fluid_max_xfer <= 0i32 { BUCKET_VOLUME.to_i32() } else { md.params.fluid_max_xfer }
+    let reg: i32 = md.effective_regulator(ids)
+
+    // 1. Sibling router fluid handler.
+    if w.routers.remove(tgt.pos) is .Some(other) {
+        let did: bool = false
+        if inspect_item_fluid(ids, other.buffer) is .Some(oi) {
+            let lvl: i64 = if md.params.fluid_reg_abs { oi.amount } else if oi.capacity > 0i64 { (oi.amount * 100i64) / oi.capacity } else { 0i64 }
+            let allow_rem: i32 = if dir == .ToRouter { r.fluid_rem_in } else { r.fluid_rem_out }
+            let budget: i64 = (if max_xf < allow_rem { max_xf } else { allow_rem }).to_i64()
+            if budget > 0i64 {
+                if dir == .ToRouter && (reg <= 0i32 || lvl > reg.to_i64()) {
+                    let (fh, can_ex): (u64, i64) = item_fluid_extract(ids, mut other.buffer, 0u64, budget, true)
+                    if can_ex > 0i64 && filter_test_fluid(mut rc, ids, md, fh) {
+                        let ins: i64 = item_fluid_insert(ids, mut r.buffer, fh, can_ex, false)
+                        if ins > 0i64 {
+                            let _ = item_fluid_extract(ids, mut other.buffer, fh, ins, false)
+                            r.fluid_rem_in = clamp_i32(r.fluid_rem_in - ins.to_i32(), 0i32, 10_000_000i32)
+                            r.rev += 1u64; other.rev += 1u64; w.dirty = true; did = true
+                        }
+                    }
+                } else if dir == .FromRouter && (reg <= 0i32 || lvl < reg.to_i64()) {
+                    let (fh, can_ex): (u64, i64) = item_fluid_extract(ids, mut r.buffer, 0u64, budget, true)
+                    if can_ex > 0i64 && filter_test_fluid(mut rc, ids, md, fh) {
+                        let ins: i64 = item_fluid_insert(ids, mut other.buffer, fh, can_ex, false)
+                        if ins > 0i64 {
+                            let _ = item_fluid_extract(ids, mut r.buffer, fh, ins, false)
+                            r.fluid_rem_out = clamp_i32(r.fluid_rem_out - ins.to_i32(), 0i32, 10_000_000i32)
+                            r.rev += 1u64; other.rev += 1u64; w.dirty = true; did = true
+                        }
+                    }
+                }
+            }
+        }
+        let _ = w.routers.insert(tgt.pos, move other)
+        return did
+    }
+
+    // 2. Cross-mod PortBus fluid endpoint.
+    let pbuf: [marrow.PortSlotView; 16] = [marrow.PortSlotView { resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32 }; 16]
+    let ptotal: u32 = marrow.WorldRead.port_slots_query(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, tgt.face, marrow.PORT_DOMAIN_FLUID, 0u32, mut pbuf)
+    if ptotal > 0u32 {
+        let lim: u64 = if ptotal > 16u32 { 16u64 } else { ptotal.to_u64() }
+        let tot_amt: i64 = 0i64
+        let tot_cap: i64 = 0i64
+        let i: u64 = 0u64
+        while i < lim { tot_amt += pbuf[i].amount; tot_cap += pbuf[i].capacity; i += 1u64 }
+        let lvl: i64 = if md.params.fluid_reg_abs { tot_amt } else if tot_cap > 0i64 { (tot_amt * 100i64) / tot_cap } else { 0i64 }
+        let allow_rem: i32 = if dir == .ToRouter { r.fluid_rem_in } else { r.fluid_rem_out }
+        let budget: i64 = (if max_xf < allow_rem { max_xf } else { allow_rem }).to_i64()
+        if budget <= 0i64 { return false }
+        if dir == .ToRouter {
+            if reg > 0i32 && lvl <= reg.to_i64() { return false }
+            let j: u64 = 0u64
+            while j < lim {
+                let fh: u64 = pbuf[j].resource_hash
+                if fh != 0u64 && pbuf[j].amount > 0i64 && filter_test_fluid(mut rc, ids, md, fh) {
+                    let can_in: i64 = item_fluid_insert(ids, mut r.buffer, fh, budget, true)
+                    if can_in > 0i64 {
+                        let ex: i64 = port_extract_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, can_in, false)
+                        if ex > 0i64 {
+                            let ins: i64 = item_fluid_insert(ids, mut r.buffer, fh, ex, false)
+                            if ins < ex {
+                                let _ = port_insert_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, ex - ins, false)
+                            }
+                            if ins > 0i64 {
+                                r.fluid_rem_in = clamp_i32(r.fluid_rem_in - ins.to_i32(), 0i32, 10_000_000i32)
+                                r.rev += 1u64
+                                return true
+                            }
+                        }
+                    }
+                }
+                j += 1u64
+            }
+            return false
+        } else {
+            if reg > 0i32 && lvl >= reg.to_i64() { return false }
+            let (fh, can_ex): (u64, i64) = item_fluid_extract(ids, mut r.buffer, 0u64, budget, true)
+            if can_ex <= 0i64 || !filter_test_fluid(mut rc, ids, md, fh) { return false }
+            let is_bkt: bool = match inspect_item_fluid(ids, r.buffer) { .Some(fi) => fi.is_bucket, .None => false }
+            if is_bkt {
+                let sim_in: i64 = port_insert_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, BUCKET_VOLUME, true)
+                if sim_in < BUCKET_VOLUME { return false }
+            }
+            let ins: i64 = port_insert_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, can_ex, false)
+            if ins > 0i64 {
+                let _ = item_fluid_extract(ids, mut r.buffer, fh, ins, false)
+                r.fluid_rem_out = clamp_i32(r.fluid_rem_out - ins.to_i32(), 0i32, 10_000_000i32)
+                r.rev += 1u64
+                return true
+            }
+            return false
+        }
+    }
+
+    // 3. In-world fluid pickup / pour (vanilla water/lava/powder_snow & waterlogged blocks).
+    let (perm_ok, _): (bool, u32) = check_router_world_perm(r.owner, tgt.pos)
+    if !perm_ok { return false }
+    let sid: u32 = marrow.WorldRead.get_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z)
+    let bf: marrow.BlockFacts = query_block_facts(sid)
+    let sname: str = read_block_state_name(sid)
+    if dir == .ToRouter {
+        let is_wl: bool = sname.contains("waterlogged=true")
+        let is_src: bool = (bf.flags & marrow.BLOCK_FLUID_SOURCE) != 0u32
+        let fh: u64 = if is_wl || (is_src && (bf.flags & marrow.BLOCK_FLUID_WATER) != 0u32) {
+            ids.fluid_water
+        } else if is_src && (bf.flags & marrow.BLOCK_FLUID_LAVA) != 0u32 {
+            ids.fluid_lava
+        } else if state_base_id(sname) == "minecraft:powder_snow" {
+            ids.powder_snow
+        } else {
+            0u64
+        }
+        if fh == 0u64 || !filter_test_fluid(mut rc, ids, md, fh) { return false }
+        if item_fluid_insert(ids, mut r.buffer, fh, BUCKET_VOLUME, true) != BUCKET_VOLUME { return false }
+        if is_wl {
+            let dry: str = state_with_prop(sname, "waterlogged", "false")
+            let dry_sid: u32 = rc.resolve_state(dry)
+            if dry_sid == 0u32 { return false }
+            marrow.WorldWrite.set_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, dry_sid)
+        } else {
+            marrow.WorldWrite.set_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, 0u32)
+        }
+        let _ = item_fluid_insert(ids, mut r.buffer, fh, BUCKET_VOLUME, false)
+        let snd: str = if fh == ids.fluid_lava { "minecraft:item.bucket.fill_lava" } else if fh == ids.powder_snow { "minecraft:item.bucket.fill_powder_snow" } else { "minecraft:item.bucket.fill" }
+        router_play_sound(r, tgt.pos, id_hash_str(snd), 1.0f32, 1.0f32)
+        r.rev += 1u64
+        return true
+    } else {
+        let (fh, can_ex): (u64, i64) = item_fluid_extract(ids, mut r.buffer, 0u64, BUCKET_VOLUME, true)
+        if can_ex < BUCKET_VOLUME || !filter_test_fluid(mut rc, ids, md, fh) { return false }
+        let is_air: bool = is_state_air(sid)
+        let can_wl: bool = fh == ids.fluid_water && sname.contains("waterlogged=false")
+        let is_repl: bool = (bf.flags & marrow.BLOCK_REPLACEABLE) != 0u32
+        if !md.params.fluid_force_empty && !is_air && !can_wl { return false }
+        if !is_air && !can_wl && !is_repl { return false }
+        let dim_nm: str = read_dim_name(tgt.pos.dim)
+        if fh == ids.fluid_water && dim_nm == "minecraft:the_nether" {
+            let _ = item_fluid_extract(ids, mut r.buffer, fh, BUCKET_VOLUME, false)
+            router_play_sound(r, tgt.pos, id_hash_str("minecraft:block.fire.extinguish"), 0.5f32, 2.6f32)
+            if r.muffler_count < 2i32 {
+                let p: marrow.Vec3d = marrow.Vec3d { x: tgt.pos.x.to_f64() + 0.5f64, y: tgt.pos.y.to_f64() + 0.5f64, z: tgt.pos.z.to_f64() + 0.5f64 }
+                let d: marrow.Vec3d = marrow.Vec3d { x: 0.3f64, y: 0.3f64, z: 0.3f64 }
+                let _ = marrow.WorldWrite.spawn_particle(tgt.pos.dim, ids.part_large_smoke, p, d, 0.02f32, 8u32, 0u64, 0u32)
+            }
+            r.rev += 1u64
+            return true
+        }
+        let place_sid: u32 = if can_wl {
+            rc.resolve_state(state_with_prop(sname, "waterlogged", "true"))
+        } else if fh == ids.fluid_water {
+            rc.resolve_state("minecraft:water[level=0]")
+        } else if fh == ids.fluid_lava {
+            rc.resolve_state("minecraft:lava[level=0]")
+        } else if fh == ids.powder_snow {
+            rc.resolve_state("minecraft:powder_snow")
+        } else {
+            0u32
+        }
+        if place_sid == 0u32 { return false }
+        marrow.WorldWrite.set_block(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, place_sid)
+        let _ = item_fluid_extract(ids, mut r.buffer, fh, BUCKET_VOLUME, false)
+        let snd: str = if fh == ids.fluid_lava { "minecraft:item.bucket.empty_lava" } else if fh == ids.powder_snow { "minecraft:item.bucket.empty_powder_snow" } else { "minecraft:item.bucket.empty" }
+        router_play_sound(r, tgt.pos, id_hash_str(snd), 1.0f32, 1.0f32)
+        r.rev += 1u64
+        true
+    }
+}
+
+priv fn exec_player_module(
+    mut rc: RegistryCache,
+    ids: IdCache,
+    cfg: MrConfig,
+    mut r: RouterNode,
+    md: ModuleData,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    // Strictly owner-only: never touch any other player's inventory.
+    if !uuid_is_set(md.owner.uuid) { return false }
+    let pid: u32 = find_online_player_by_uuid(md.owner.uuid)
+    if pid == 0u32 { return false }
+    if marrow.WorldRead.player_vitals(pid) is .Some(v) {
+        if (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || v.health <= 0.0f32 || v.game_mode == marrow.GAME_MODE_SPECTATOR {
+            return false
+        }
+    }
+    let pdim: i32 = marrow.WorldRead.player_dim(pid)
+    if cfg.is_dim_blacklisted(read_dim_name(r.pos.dim)) || cfg.is_dim_blacklisted(read_dim_name(pdim)) {
+        return false
+    }
+    let sect: PlayerSection = md.params.player_section
+    if sect == .Ender {
+        // Pending GAP-MR-02 (WorldWrite.player_ender_chest_transfer). Fail closed.
+        return false
+    }
+    let (s_lo, s_hi): (u16, u16) = match sect {
+        .Main => (0u16, 36u16),
+        .MainNoHotbar => (9u16, 36u16),
+        .Armor => (36u16, 40u16),
+        .Offhand => (40u16, 41u16),
+        .Ender => (0u16, 0u16),
+    }
+    let ipt: i32 = md.effective_ipt(ids, r.items_per_tick)
+    let reg: i32 = md.effective_regulator(ids)
+
+    if md.params.player_dir == .ToRouter {
+        if !r.buffer.is_empty() && marrow.Data.tag_has(ids.tag_player_blacklist, resource.key_from_bits(r.buffer.item_hash)) {
+            return false
+        }
+        let s: u16 = s_lo
+        while s < s_hi {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s)
+            if !marrow.stack_handle_is_empty(sh) {
+                let mid: u32 = stack_meta_id(sh)
+                if marrow.Data.tag_has(ids.tag_player_blacklist, resource.key_from_bits(sh.key.bits)) {
+                    s += 1u16; continue
+                }
+                if sect == .Armor {
+                    if marrow.WorldRead.item_details_for(sh.key.bits, mid) is .Some(det) {
+                        if (det.flags & marrow.ITEM_FLAG_PREVENT_ARMOR_CHANGE) != 0u32 {
+                            s += 1u16; continue
+                        }
+                    }
+                }
+                let cand: SavedStack = saved_from_live(sh)
+                if (r.buffer.is_empty() || saved_same_item_and_meta(r.buffer, cand))
+                    && filter_test_item(mut rc, ids, .Player, md, cand) {
+                    let ms: i32 = query_max_stack(cand.item_hash, mid)
+                    let space: i32 = if r.buffer.is_empty() { ms } else { ms - r.buffer.count }
+                    let want: i32 = if ipt < space { ipt } else { space }
+                    if want > cand.count { want = cand.count }
+                    if reg > 0i32 {
+                        let have: i32 = 0i32
+                        let k: u16 = s_lo
+                        while k < s_hi {
+                            let kh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, k)
+                            if !marrow.stack_handle_is_empty(kh) && kh.key.bits == cand.item_hash {
+                                have += clamp_i64(kh.amount, 0i64, 99i64).to_i32()
+                            }
+                            k += 1u16
+                        }
+                        let allow: i32 = have - reg
+                        if allow < want { want = allow }
+                    }
+                    if want > 0i32 {
+                        let rem: i32 = cand.count - want
+                        let next_sh: marrow.StackHandle = if rem <= 0i32 {
+                            marrow.stack_handle_empty()
+                        } else {
+                            make_stack_handle(cand.item_hash, rem.to_i64(), mid)
+                        }
+                        if marrow.WorldWrite.set_player_slot(pid, s, next_sh) {
+                            let _ = router_buffer_insert(mut r, cand.with_count(want), ms, false)
+                            return true
+                        }
+                    }
+                }
+            }
+            s += 1u16
+        }
+        return false
+    }
+
+    // FROM_ROUTER
+    if r.buffer.is_empty() { return false }
+    if marrow.Data.tag_has(ids.tag_player_blacklist, resource.key_from_bits(r.buffer.item_hash)) { return false }
+    if !filter_test_item(mut rc, ids, .Player, md, r.buffer) { return false }
+    let live_buf: marrow.StackHandle = saved_to_live(mut r.buffer)
+    let mid: u32 = stack_meta_id(live_buf)
+    if sect == .Armor {
+        let .Some(det) = marrow.WorldRead.item_details_for(r.buffer.item_hash, mid) else { return false }
+        let eq: u8 = ((det.flags & marrow.ITEM_FLAG_EQUIP_SLOT_MASK) >> marrow.ITEM_FLAG_EQUIP_SLOT_SHIFT).to_u8()
+        let aslot: u16 = if eq == marrow.ITEM_EQUIP_FEET { 36u16 }
+            else if eq == marrow.ITEM_EQUIP_LEGS { 37u16 }
+            else if eq == marrow.ITEM_EQUIP_CHEST { 38u16 }
+            else if eq == marrow.ITEM_EQUIP_HEAD { 39u16 }
+            else { 0u16 }
+        if aslot == 0u16 { return false }
+        if !marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, aslot)) { return false }
+        if marrow.WorldWrite.set_player_slot(pid, aslot, make_stack_handle(r.buffer.item_hash, 1i64, mid)) {
+            let _ = router_buffer_extract(mut r, 1i32, false)
+            return true
+        }
+        return false
+    }
+
+    let n_send: i32 = if ipt < r.buffer.count { ipt } else { r.buffer.count }
+    if reg > 0i32 {
+        let have: i32 = 0i32
+        let k: u16 = s_lo
+        while k < s_hi {
+            let kh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, k)
+            if !marrow.stack_handle_is_empty(kh) && kh.key.bits == r.buffer.item_hash {
+                have += clamp_i64(kh.amount, 0i64, 99i64).to_i32()
+            }
+            k += 1u16
+        }
+        let allow: i32 = reg - have
+        if allow <= 0i32 { return false }
+        if allow < n_send { n_send = allow }
+    }
+    let ms: i32 = query_max_stack(r.buffer.item_hash, mid)
+    let rem: i32 = n_send
+    // Pass 1: merge into matching stacks.
+    let s1: u16 = s_lo
+    while s1 < s_hi && rem > 0i32 {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s1)
+        if !marrow.stack_handle_is_empty(sh) && sh.key.bits == r.buffer.item_hash {
+            let cur: SavedStack = saved_from_live(sh)
+            if saved_same_item_and_meta(cur, r.buffer) && cur.count < ms {
+                let put: i32 = if rem < ms - cur.count { rem } else { ms - cur.count }
+                if marrow.WorldWrite.set_player_slot(pid, s1, make_stack_handle(r.buffer.item_hash, (cur.count + put).to_i64(), mid)) {
+                    rem -= put
+                }
+            }
+        }
+        s1 += 1u16
+    }
+    // Pass 2: empty slots.
+    let s2: u16 = s_lo
+    while s2 < s_hi && rem > 0i32 {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s2)
+        if marrow.stack_handle_is_empty(sh) {
+            let put: i32 = if rem < ms { rem } else { ms }
+            if marrow.WorldWrite.set_player_slot(pid, s2, make_stack_handle(r.buffer.item_hash, put.to_i64(), mid)) {
+                rem -= put
+            }
+        }
+        s2 += 1u16
+    }
+    let sent: i32 = n_send - rem
+    if sent > 0i32 {
+        let _ = router_buffer_extract(mut r, sent, false)
+        return true
+    }
+    false
+}
+
+priv fn exec_vacuum_module(
+    mut rc: RegistryCache,
+    ids: IdCache,
+    cfg: MrConfig,
+    mut r: RouterNode,
+    mod_idx: u64,
+    md: ModuleData,
+    range: i32,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let abs_dir: u8 = rel_dir_to_abs(md.params.facing, r.facing)
+    let offset: i32 = if md.params.facing == .None { 0i32 } else { range + 1i32 }
+    let centre: DimPos = dpos_step(r.pos, abs_dir, offset)
+    let rf: f64 = range.to_f64()
+    let mn: marrow.Vec3d = marrow.Vec3d { x: centre.x.to_f64() - rf, y: centre.y.to_f64() - rf, z: centre.z.to_f64() - rf }
+    let mx: marrow.Vec3d = marrow.Vec3d { x: centre.x.to_f64() + 1.0f64 + rf, y: centre.y.to_f64() + 1.0f64 + rf, z: centre.z.to_f64() + 1.0f64 + rf }
+    let eids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let n: u32 = marrow.WorldRead.entity_query_box(r.pos.dim, mn, mx, mut eids)
+    if n == 0u32 { return false }
+    let ipt: i32 = md.effective_ipt(ids, r.items_per_tick)
+    let xp_mode: bool = md.augment_count(ids, .XpVacuum) > 0i32
+
+    if xp_mode {
+        let xt: XpType = if rc.xp_type_available(md.params.vac_xp_type) { md.params.vac_xp_type } else { .BottleOEnchanting }
+        let ratio: i32 = xp_type_ratio(xt)
+        let out_hash: u64 = id_hash_str(xp_type_id(xt))
+        if xp_type_is_solid(xt) {
+            if !r.buffer.is_empty() && (r.buffer.item_hash != out_hash || r.buffer.has_meta()) { return false }
+            let ms: i32 = query_max_stack(out_hash, 0u32)
+            let cur_cnt: i32 = if r.buffer.is_empty() { 0i32 } else { r.buffer.count }
+            let space_xp: i32 = (ms - cur_cnt) * ratio
+            if space_xp <= 0i32 { return false }
+            let did: bool = false
+            let i: u64 = 0u64
+            while i < n.to_u64() && i < 64u64 && space_xp > 0i32 {
+                let eid: ai.EntityId = eids[i]
+                if marrow.WorldRead.xp_orb_get(eid) is .Some(orb) {
+                    if orb.value > 0i32 && orb.count > 0i32 {
+                        let rem_cnt: i32 = orb.count
+                        let rate: i32 = ipt
+                        while orb.value <= space_xp && rate > 0i32 && rem_cnt > 0i32 {
+                            r.mod_xp_buf[mod_idx] += orb.value
+                            if r.mod_xp_buf[mod_idx] >= ratio {
+                                let mk_cnt: i32 = r.mod_xp_buf[mod_idx] / ratio
+                                let ins: i32 = router_buffer_insert(mut r, SavedStack.plain(out_hash, mk_cnt), ms, false)
+                                r.mod_xp_buf[mod_idx] -= ins * ratio
+                            }
+                            space_xp -= orb.value
+                            rem_cnt -= 1i32
+                            rate -= 1i32
+                            did = true
+                        }
+                        if rem_cnt != orb.count {
+                            if rem_cnt <= 0i32 {
+                                let _ = marrow.WorldWrite.entity_despawn(eid)
+                            } else {
+                                let _ = marrow.WorldWrite.xp_orb_set(eid, orb.value, rem_cnt, orb.age, marrow.XP_ORB_SET_COUNT)
+                            }
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            return did
+        }
+        // Fluid XP mode (when an optional modded XP fluid is registered).
+        let did: bool = false
+        let i: u64 = 0u64
+        while i < n.to_u64() && i < 64u64 {
+            let eid: ai.EntityId = eids[i]
+            if marrow.WorldRead.xp_orb_get(eid) is .Some(orb) {
+                if orb.value > 0i32 && orb.count > 0i32 {
+                    let mb: i64 = (orb.value * ratio + r.mod_xp_buf[mod_idx]).to_i64()
+                    let ins: i64 = item_fluid_insert(ids, mut r.buffer, out_hash, mb, false)
+                    if ins > 0i64 {
+                        r.mod_xp_buf[mod_idx] = (mb - ins).to_i32()
+                        if orb.count <= 1i32 {
+                            let _ = marrow.WorldWrite.entity_despawn(eid)
+                        } else {
+                            let _ = marrow.WorldWrite.xp_orb_set(eid, orb.value, orb.count - 1i32, orb.age, marrow.XP_ORB_SET_COUNT)
+                        }
+                        r.rev += 1u64
+                        did = true
+                    }
+                }
+            }
+            i += 1u64
+        }
+        return did
+    }
+
+    // Item mode (note: ItemEntity.hasPickUpDelay() awaits GAP-ART-08.2 `ED_FLAG_PICKUP_DELAY`).
+    let reg: i32 = md.effective_regulator(ids)
+    let to_pick: i32 = ipt
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 64u64 && to_pick > 0i32 {
+        let eid: ai.EntityId = eids[i]
+        if marrow.WorldRead.entity_get(eid) is .Some(info) {
+            if info.type_hash == ids.ent_item && (info.flags & marrow.ENTITY_FLAG_DEAD) == 0u32 {
+                let sh: marrow.StackHandle = marrow.WorldRead.entity_item(eid, 0u8)
+                if !marrow.stack_handle_is_empty(sh) {
+                    let cand: SavedStack = saved_from_live(sh)
+                    if (r.buffer.is_empty() || saved_same_item_and_meta(r.buffer, cand))
+                        && filter_test_item(mut rc, ids, .Vacuum, md, cand) {
+                        let ms: i32 = query_max_stack(cand.item_hash, stack_meta_id(sh))
+                        let in_r: i32 = if r.buffer.is_empty() { 0i32 } else { r.buffer.count }
+                        let cap: i32 = if reg > 0i32 && reg < ms { reg } else { ms }
+                        let space: i32 = cap - in_r
+                        if space > 0i32 {
+                            let want: i32 = if to_pick < space { to_pick } else { space }
+                            let taken_sh: marrow.StackHandle = marrow.WorldWrite.entity_item_take(eid, want.to_u32())
+                            if !marrow.stack_handle_is_empty(taken_sh) {
+                                let taken: SavedStack = saved_from_live(taken_sh)
+                                let ins: i32 = router_buffer_insert(mut r, taken, ms, false)
+                                if ins < taken.count {
+                                    let back: SavedStack = taken.with_count(taken.count - ins)
+                                    let _ = marrow.WorldWrite.drop_item_ex(r.pos.dim, info.pos, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, saved_to_live(mut back), 0i32)
+                                }
+                                if ins > 0i32 {
+                                    to_pick -= ins
+                                    if cfg.vacuum_particles && r.muffler_count < 2i32 {
+                                        let pp: marrow.Vec3d = marrow.Vec3d { x: info.pos.x, y: info.pos.y + 0.25f64, z: info.pos.z }
+                                        let z: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+                                        let _ = marrow.WorldWrite.spawn_particle(r.pos.dim, ids.part_cloud, pp, z, 0.0f32, 2u32, 0u64, 0u32)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    to_pick < ipt
+}
+
+priv fn exec_activator_module(
+    mut rc: RegistryCache,
+    ids: IdCache,
+    mut r: RouterNode,
+    md: ModuleData,
+    range: i32,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if md.params.facing == .None { return false }
+    if !r.buffer.is_empty() && marrow.Data.tag_has(ids.tag_activator_blacklist, resource.key_from_bits(r.buffer.item_hash)) {
+        return false
+    }
+    let flt_empty: bool = filter_non_empty_count(md) == 0u64
+    if !r.buffer.is_empty() && !filter_test_item(mut rc, ids, .Activator, md, r.buffer) { return false }
+    if r.buffer.is_empty() && !flt_empty && md.params.flags.white_list { return false }
+
+    // Only `ITEM_OR_BLOCK` with `minecraft:bone_meal` has a real vanilla server primitive
+    // on `snap-bb690a97` (`WorldWrite.apply_bonemeal`). All other `useItemOn`, `useItem`,
+    // `interactOn`, and `attack` actions fail closed pending `GAP-MR-01`.
+    if md.params.act_action != .ItemOrBlock || r.buffer.is_empty() || r.buffer.item_hash != ids.bone_meal {
+        return false
+    }
+    let abs_dir: u8 = rel_dir_to_abs(md.params.facing, r.facing)
+    let (sx, sy, sz): (i32, i32, i32) = dir_step(abs_dir)
+    let x_off: i32 = sx
+    let y_off: i32 = sy
+    let z_off: i32 = sz
+    let tp: DimPos = dpos_step(r.pos, abs_dir, 1i32)
+    let look: LookDir = md.params.act_look
+    if look != .Level {
+        let adj_sid: u32 = marrow.WorldRead.get_block(tp.dim, tp.x, tp.y, tp.z)
+        let adj_bf: marrow.BlockFacts = query_block_facts(adj_sid)
+        if (adj_bf.flags & marrow.BLOCK_FULL_CUBE) != 0u32 {
+            y_off = if look == .Above { -1i32 } else { 1i32 }
+        } else {
+            tp.y += if look == .Above { 1i32 } else { -1i32 }
+            y_off = if look == .Above { 1i32 } else { -1i32 }
+        }
+    }
+    let r2: i64 = range.to_i64() * range.to_i64()
+    while dpos_dist_sq(r.pos, tp) <= r2 {
+        if !is_pos_loaded(tp) { return false }
+        let sid: u32 = marrow.WorldRead.get_block(tp.dim, tp.x, tp.y, tp.z)
+        if !is_state_air(sid) {
+            let (ok, _): (bool, u32) = check_router_world_perm(r.owner, tp)
+            if ok && marrow.WorldWrite.apply_bonemeal(tp.dim, tp.x, tp.y, tp.z) {
+                let _ = router_buffer_extract(mut r, 1i32, false)
+                return true
+            }
+            return false
+        }
+        tp.x += x_off; tp.y += y_off; tp.z += z_off
+    }
+    false
+}
+
+/// Executes all installed modules of `r` in slot order `0..8`.
+/// `r` MUST already be removed from `w.routers` by the caller so sibling routers can be accessed directly.
+pub fn execute_router_modules(
+    mut w: MrWorld,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    cfg: MrConfig,
+    mut rng: u64,
+    mut r: RouterNode,
+    pulsed: bool,
+    mut beams_out: Vec<BeamEvent>,
+    mut mimics_out: Vec<MimicEntry>,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    r.executing = true
+    let cur_rsid: u32 = marrow.WorldRead.get_block(r.pos.dim, r.pos.x, r.pos.y, r.pos.z)
+    if cur_rsid != 0u32 && cur_rsid != marrow.BLOCK_UNLOADED {
+        let fbuf: [u8; 16] = [0u8; 16]
+        let fn_len: i32 = marrow.WorldRead.block_state_prop(cur_rsid, "facing", mut fbuf)
+        if fn_len > 0i32 && fn_len <= 16i32 {
+            let fs: str = try { std.text.from_utf8_slice(fbuf[0u64..fn_len.to_u64()])? } catch { std.Malformed { .. } => "" }
+            let fd: u8 = dir_from_name(fs)
+            if !fs.is_empty() && fd >= 2u8 && fd <= 5u8 { r.facing = fd }
+        }
+    }
+    let prev_vis: bool = r.visual_active()
+    let power: i32 = read_incoming_redstone(r.pos)
+    r.redstone_power = power
+    let powered: bool = pulsed || power > 0i32
+    let new_active: bool = false
+
+    let new_weak: [u8; 6] = [0u8; 6]
+    let new_strong: [u8; 6] = [0u8; 6]
+
+    if rs_mode_should_run(r.redstone, powered, pulsed) {
+        let mi: u64 = 0u64
+        while mi < N_MODULE_SLOTS {
+            if r.modules[mi].is_empty() { mi += 1u64; continue }
+            let .Some(mk) = ids.module_of(r.modules[mi].item_hash) else { mi += 1u64; continue }
+            let md: ModuleData = read_module_from_mcp1(r.modules[mi].mcp1.view_of())
+            let cost: i64 = cfg.module_energy_cost(mk, md.params.act_action == .AttackEntity).to_i64()
+            if cost > r.energy { mi += 1u64; continue }
+            let mod_rs: RedstoneMode = md.effective_redstone(ids)
+            let is_extruder: bool = mk == .Extruder1 || mk == .Extruder2
+            if !is_extruder && !rs_mode_should_run(mod_rs, powered, pulsed) { mi += 1u64; continue }
+            if module_is_directional(mk) && !module_is_omni(mk) && md.params.facing == .None {
+                mi += 1u64; continue
+            }
+
+            let range: i32 = md.effective_range(ids, cfg, mk)
+            let abs_dir: u8 = rel_dir_to_abs(md.params.facing, r.facing)
+            let opp: u8 = dir_opposite(abs_dir)
+            let adj: DimPos = dpos_step(r.pos, abs_dir, 1i32)
+            let did: bool = false
+
+            match mk {
+                .Sender1 => {
+                    if !r.buffer.is_empty() && filter_test_item(mut rc, ids, mk, md, r.buffer) {
+                        if resolve_effective_item_target(w, ids, cfg, r, mk, md) is .Some(tgt) {
+                            let ih: u64 = r.buffer.item_hash
+                            let sent: i32 = send_buffer_to_target(mut w, ids, mut r, md, tgt)
+                            if sent > 0i32 {
+                                did = true
+                                if cfg.sender_particles && r.muffler_count < 2i32 {
+                                    beams_out.push(make_beam(r, tgt.pos, 0xFFC0_00E0u32, ih, sent, false, false))
+                                }
+                            }
+                        }
+                    }
+                },
+                .Sender2 | .Sender3 => {
+                    if !r.buffer.is_empty() && filter_test_item(mut rc, ids, mk, md, r.buffer) {
+                        let ts: Vec<ModuleTarget> = valid_targets_sorted(cfg, r, mk, range, md, false)
+                        if !ts.is_empty() {
+                            let tgt: ModuleTarget = ts[0u64].clone_tgt()
+                            let ih: u64 = r.buffer.item_hash
+                            let sent: i32 = send_buffer_to_target(mut w, ids, mut r, md, tgt)
+                            if sent > 0i32 {
+                                did = true
+                                if cfg.sender_particles && r.muffler_count < 2i32 {
+                                    if mk == .Sender3 {
+                                        let front_p: DimPos = dpos_step(r.pos, r.facing, 1i32)
+                                        beams_out.push(make_beam(r, front_p, 0x8000_80E0u32, ih, sent, false, true))
+                                    } else {
+                                        beams_out.push(make_beam(r, tgt.pos, 0xFF80_00E0u32, ih, sent, false, false))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .Puller1 => {
+                    let taken: SavedStack = target_item_pull_into_router(mut w, mut rc, ids, mut r, mi, mk, md, adj, opp, false)
+                    did = !taken.is_empty()
+                },
+                .Puller2 => {
+                    let ts: Vec<ModuleTarget> = valid_targets_sorted(cfg, r, mk, range, md, false)
+                    if !ts.is_empty() {
+                        let tgt: ModuleTarget = ts[0u64].clone_tgt()
+                        let taken: SavedStack = target_item_pull_into_router(mut w, mut rc, ids, mut r, mi, mk, md, tgt.pos, tgt.face, false)
+                        if !taken.is_empty() {
+                            did = true
+                            if cfg.puller_particles && r.muffler_count < 2i32 {
+                                beams_out.push(make_beam(r, tgt.pos, 0x6080_FFE0u32, taken.item_hash, taken.count, true, false))
+                            }
+                        }
+                    }
+                },
+                .Distributor => {
+                    let ts: Vec<ModuleTarget> = valid_targets_sorted(cfg, r, mk, range, md, true)
+                    let nt: u64 = ts.len()
+                    let pulling: bool = md.params.dist_dir == .ToRouter
+                    if nt > 0u64 && (pulling || (!r.buffer.is_empty() && filter_test_item(mut rc, ids, mk, md, r.buffer))) {
+                        let chosen: Option<u64> = .None
+                        match md.params.dist_strategy {
+                            .Random => {
+                                chosen = .Some(rng_next_u64(mut rng) % nt)
+                            },
+                            .RoundRobin => {
+                                let k: u64 = 0u64
+                                while k < nt {
+                                    let idx: u64 = (r.mod_rr_pos[mi].to_u64() + k) % nt
+                                    let ok: bool = if pulling {
+                                        !target_item_pull_into_router(mut w, mut rc, ids, mut r, mi, mk, md, ts[idx].pos, ts[idx].face, true).is_empty()
+                                    } else {
+                                        let one: SavedStack = r.buffer.with_count(1i32)
+                                        target_item_insert(mut w, r.pos, ts[idx].pos, ts[idx].face, mut one, 1i32, true) > 0i32
+                                    }
+                                    if ok {
+                                        chosen = .Some(idx)
+                                        r.mod_rr_pos[mi] = ((idx + 1u64) % nt).to_u32()
+                                        break
+                                    }
+                                    k += 1u64
+                                }
+                            },
+                            .NearestFirst => {
+                                let idx: u64 = 0u64
+                                while idx < nt {
+                                    let ok: bool = if pulling {
+                                        !target_item_pull_into_router(mut w, mut rc, ids, mut r, mi, mk, md, ts[idx].pos, ts[idx].face, true).is_empty()
+                                    } else {
+                                        let one: SavedStack = r.buffer.with_count(1i32)
+                                        target_item_insert(mut w, r.pos, ts[idx].pos, ts[idx].face, mut one, 1i32, true) > 0i32
+                                    }
+                                    if ok { chosen = .Some(idx); break }
+                                    idx += 1u64
+                                }
+                            },
+                            .FurthestFirst => {
+                                let k: u64 = nt
+                                while k > 0u64 {
+                                    k -= 1u64
+                                    let ok: bool = if pulling {
+                                        !target_item_pull_into_router(mut w, mut rc, ids, mut r, mi, mk, md, ts[k].pos, ts[k].face, true).is_empty()
+                                    } else {
+                                        let one: SavedStack = r.buffer.with_count(1i32)
+                                        target_item_insert(mut w, r.pos, ts[k].pos, ts[k].face, mut one, 1i32, true) > 0i32
+                                    }
+                                    if ok { chosen = .Some(k); break }
+                                }
+                            },
+                        }
+                        if chosen is .Some(ci) {
+                            let tgt: ModuleTarget = ts[ci].clone_tgt()
+                            if pulling {
+                                let taken: SavedStack = target_item_pull_into_router(mut w, mut rc, ids, mut r, mi, mk, md, tgt.pos, tgt.face, false)
+                                if !taken.is_empty() {
+                                    did = true
+                                    if cfg.puller_particles && r.muffler_count < 2i32 {
+                                        beams_out.push(make_beam(r, tgt.pos, 0x6080_FFE0u32, taken.item_hash, taken.count, true, false))
+                                    }
+                                }
+                            } else {
+                                let ih: u64 = r.buffer.item_hash
+                                let sent: i32 = send_buffer_to_target(mut w, ids, mut r, md, tgt)
+                                if sent > 0i32 {
+                                    did = true
+                                    if cfg.sender_particles && r.muffler_count < 2i32 {
+                                        beams_out.push(make_beam(r, tgt.pos, 0xFF80_00E0u32, ih, sent, false, false))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .Dropper | .Flinger => {
+                    let reg: i32 = md.effective_regulator(ids)
+                    if !r.buffer.is_empty() && filter_test_item(mut rc, ids, mk, md, r.buffer) && is_reg_ok(r, reg, false) && is_pos_loaded(adj) {
+                        let ipt: i32 = md.effective_ipt(ids, r.items_per_tick)
+                        let avail: i32 = r.buffer.count - reg
+                        let n_drop: i32 = if ipt < avail { ipt } else { avail }
+                        if n_drop > 0i32 {
+                            let (fx, fy, fz): (i32, i32, i32) = dir_step(opp)
+                            let sp: marrow.Vec3d = marrow.Vec3d {
+                                x: adj.x.to_f64() + 0.5f64 + 0.2f64 * fx.to_f64(),
+                                y: adj.y.to_f64() + 0.5f64 + 0.2f64 * fy.to_f64(),
+                                z: adj.z.to_f64() + 0.5f64 + 0.2f64 * fz.to_f64(),
+                            }
+                            let vel: marrow.Vec3d = if mk == .Flinger {
+                                flinger_velocity(r.facing, md.params.facing, md.params.flinger_speed, md.params.flinger_pitch, md.params.flinger_yaw)
+                            } else {
+                                marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+                            }
+                            let delay: i32 = md.augment_count(ids, .PickupDelay) * PICKUP_DELAY_TICKS_PER_AUGMENT
+                            let drop_s: SavedStack = r.buffer.with_count(n_drop)
+                            let sh: marrow.StackHandle = saved_to_live(mut drop_s)
+                            if marrow.WorldWrite.drop_item_ex(adj.dim, sp, vel, sh, delay) {
+                                let _ = router_buffer_extract(mut r, n_drop, false)
+                                did = true
+                                if mk == .Flinger && cfg.flinger_effects {
+                                    let pn: u32 = clamp_i32((md.params.flinger_speed * 5.0f32 + 0.5f32).to_i32(), 0i32, 100i32).to_u32()
+                                    if pn > 0u32 && r.muffler_count < 2i32 {
+                                        let cp: marrow.Vec3d = marrow.Vec3d { x: adj.x.to_f64() + 0.5f64, y: adj.y.to_f64() + 0.5f64, z: adj.z.to_f64() + 0.5f64 }
+                                        let z: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+                                        let _ = marrow.WorldWrite.spawn_particle(adj.dim, ids.part_large_smoke, cp, z, 0.0f32, pn, 0u64, 0u32)
+                                    }
+                                    router_play_sound(r, adj, ids.snd_thud, 0.5f32 + md.params.flinger_speed * 0.25f32, 1.0f32)
+                                }
+                            }
+                        }
+                    }
+                },
+                .Void => {
+                    let reg: i32 = md.effective_regulator(ids)
+                    if !r.buffer.is_empty() && filter_test_item(mut rc, ids, mk, md, r.buffer) {
+                        let ipt: i32 = md.effective_ipt(ids, r.items_per_tick)
+                        let avail: i32 = r.buffer.count - reg
+                        let n_void: i32 = if ipt < avail { ipt } else { avail }
+                        if n_void > 0i32 {
+                            let _ = router_buffer_extract(mut r, n_void, false)
+                            did = true
+                        }
+                    }
+                },
+                .Creative => {
+                    let raw: Vec<SavedStack> = Vec.new<SavedStack>()
+                    let fi: u64 = 0u64
+                    while fi < md.filter.len() {
+                        if !md.filter[fi].is_empty() { raw.push(md.filter[fi].clone_stack()) }
+                        fi += 1u64
+                    }
+                    if !raw.is_empty() {
+                        let ipt: i32 = md.effective_ipt(ids, r.items_per_tick)
+                        let tries: u64 = 0u64
+                        while tries < raw.len() {
+                            let idx: u64 = r.mod_rr_pos[mi].to_u64() % raw.len()
+                            r.mod_rr_pos[mi] = ((idx + 1u64) % raw.len()).to_u32()
+                            let ms: i32 = query_max_stack(raw[idx].item_hash, raw[idx].meta_id)
+                            let ins: i32 = router_buffer_insert(mut r, raw[idx].with_count(ipt), ms, false)
+                            if ins > 0i32 { did = true; break }
+                            tries += 1u64
+                        }
+                    }
+                },
+                .Detector => {
+                    if !r.buffer.is_empty() && filter_test_item(mut rc, ids, mk, md, r.buffer) {
+                        let lvl: u8 = if md.params.det_level > 15u8 { 15u8 } else { md.params.det_level }
+                        if md.params.facing == .None {
+                            let f: u64 = 0u64
+                            while f < 6u64 {
+                                if lvl > new_weak[f] { new_weak[f] = lvl }
+                                if md.params.det_strong && lvl > new_strong[f] { new_strong[f] = lvl }
+                                f += 1u64
+                            }
+                        } else {
+                            let f: u64 = abs_dir.to_u64()
+                            if lvl > new_weak[f] { new_weak[f] = lvl }
+                            if md.params.det_strong && lvl > new_strong[f] { new_strong[f] = lvl }
+                        }
+                        did = true
+                    }
+                },
+                .Placer => {
+                    let reg: i32 = md.effective_regulator(ids)
+                    if !r.buffer.is_empty() && is_reg_ok(r, reg, false) && filter_test_item(mut rc, ids, mk, md, r.buffer) {
+                        let sid: u32 = try_place_saved_block(mut w, ids, r.owner, r.buffer.with_count(1i32), adj, abs_dir)
+                        if sid != 0u32 {
+                            let _ = router_buffer_extract(mut r, 1i32, false)
+                            if cfg.placer_particles && r.muffler_count == 0i32 {
+                                let _ = marrow.WorldWrite.level_event(adj.dim, marrow.LEVEL_EVENT_DESTROY_BLOCK, adj.x, adj.y, adj.z, sid)
+                            }
+                            did = true
+                        }
+                    }
+                },
+                .Breaker => {
+                    // Pending GAP-BG2-04 (`roll_block_loot` with stored pickaxe `(item_hash, meta_id)`)
+                    // and GAP-MR-03 (`block_tool_check_for` + `spawnAfterBreak`). Fail closed so we
+                    // never void drops or ignore Silk Touch / Fortune / harvest tier.
+                    did = false
+                },
+                .Extruder1 => {
+                    let extend: bool = extruder_should_extend(mod_rs, power)
+                    let fi: u64 = abs_dir.to_u64()
+                    let dist: i32 = r.ext_dist[fi]
+                    let reg: i32 = md.effective_regulator(ids)
+                    if extend && !r.buffer.is_empty() && dist < range && is_reg_ok(r, reg, false) {
+                        let pp: DimPos = dpos_step(r.pos, abs_dir, dist + 1i32)
+                        let sid: u32 = try_place_saved_block(mut w, ids, r.owner, r.buffer.with_count(1i32), pp, abs_dir)
+                        if sid != 0u32 {
+                            let _ = router_buffer_extract(mut r, 1i32, false)
+                            let nd: i32 = dist + 1i32
+                            r.ext_dist[fi] = nd
+                            if cfg.extruder_sound {
+                                if marrow.WorldRead.block_sounds(sid) is .Some(bs) {
+                                    router_play_sound(r, pp, bs.place_hash, 1.0f32, 0.5f32 + nd.to_f32() * 0.1f32)
+                                }
+                            }
+                            try_push_entities(ids, cfg, pp, abs_dir, md.augment_count(ids, .Pushing))
+                            did = true
+                        }
+                    } else if !extend && dist > 0i32 && is_reg_ok(r, reg, true) {
+                        let bp: DimPos = dpos_step(r.pos, abs_dir, dist)
+                        if is_pos_loaded(bp) {
+                            let sid: u32 = marrow.WorldRead.get_block(bp.dim, bp.x, bp.y, bp.z)
+                            let bf: marrow.BlockFacts = query_block_facts(sid)
+                            if is_state_air(sid) || (bf.flags & marrow.BLOCK_FLUID_ANY) != 0u32 {
+                                r.ext_dist[fi] = dist - 1i32
+                                w.dirty = true
+                            }
+                            // Solid block retract awaits GAP-BG2-04 + GAP-MR-03 (fail closed, zero loss).
+                        }
+                    }
+                },
+                .Extruder2 => {
+                    let extend: bool = extruder_should_extend(mod_rs, power)
+                    let fi: u64 = abs_dir.to_u64()
+                    let dist: i32 = r.ext_dist[fi]
+                    let tpl: Vec<u64> = expand_ex2_template(md, range)
+                    let mimic: bool = md.augment_count(ids, .Mimic) > 0i32
+                    if extend && dist.to_u64() < tpl.len() {
+                        let ih: u64 = tpl[dist.to_u64()]
+                        if marrow.WorldRead.item_to_block(ih).is_none() {
+                            // Non-block item acts as an air spacer.
+                            r.ext_dist[fi] = dist + 1i32
+                            w.dirty = true
+                        } else {
+                            let pp: DimPos = dpos_step(r.pos, abs_dir, dist + 1i32)
+                            let (ok, owner_pid): (bool, u32) = check_router_world_perm(r.owner, pp)
+                            if ok {
+                                let cur_sid: u32 = marrow.WorldRead.get_block(pp.dim, pp.x, pp.y, pp.z)
+                                let cur_bf: marrow.BlockFacts = query_block_facts(cur_sid)
+                                if is_state_air(cur_sid) || (cur_bf.flags & marrow.BLOCK_REPLACEABLE) != 0u32 {
+                                    let tf_sid0: u32 = rc.resolve_state("modularrouters:template_frame")
+                                    let tf_sid: u32 = if tf_sid0 != 0u32 {
+                                        tf_sid0
+                                    } else {
+                                        match marrow.Data.find_def_id(content.TBL_BLOCK.to_u8(), ids.template_frame) {
+                                            .Some(did) => marrow.mod_block_state(did),
+                                            .None => 0u32,
+                                        }
+                                    }
+                                    let camo: str = orient_template_camo(mut rc, ih, abs_dir, r.facing)
+                                    let camo_sid: u32 = rc.resolve_state(camo)
+                                    if tf_sid != 0u32 && !camo.is_empty() && is_state_ok_for_camo(ids, camo_sid) {
+                                        if marrow.WorldWrite.place_block_as(owner_pid, pp.dim, pp.x, pp.y, pp.z, tf_sid, 0u64) {
+                                            let tf: TemplateFrameNode = TemplateFrameNode { pos: pp, camo_state: camo.clone(), extended_mimic: mimic }
+                                            apply_frame_imitate(mut rc, tf)
+                                            let _ = w.frames.insert(pp, move tf)
+                                            mimics_out.push(MimicEntry { pos: pp, state_name: move camo, is_router: false })
+                                            let nd: i32 = dist + 1i32
+                                            r.ext_dist[fi] = nd
+                                            if cfg.extruder_sound {
+                                                if marrow.WorldRead.block_sounds(camo_sid) is .Some(bs) {
+                                                    router_play_sound(r, pp, bs.place_hash, 1.0f32, 0.5f32 + nd.to_f32() * 0.1f32)
+                                                }
+                                            }
+                                            try_push_entities(ids, cfg, pp, abs_dir, md.augment_count(ids, .Pushing))
+                                            w.dirty = true
+                                            did = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if !extend && dist > 0i32 {
+                        let bp: DimPos = dpos_step(r.pos, abs_dir, dist)
+                        if is_pos_loaded(bp) {
+                            let cur_sid: u32 = marrow.WorldRead.get_block(bp.dim, bp.x, bp.y, bp.z)
+                            let cur_bf: marrow.BlockFacts = query_block_facts(cur_sid)
+                            let is_tf: bool = w.frames.contains(bp) || state_base_id(read_block_state_name(cur_sid)) == "modularrouters:template_frame"
+                            let nd: i32 = dist - 1i32
+                            r.ext_dist[fi] = nd
+                            w.dirty = true
+                            if is_tf {
+                                let _ = w.frames.remove(bp)
+                                let _ = marrow.WorldWrite.set_block_imitate(bp.dim, bp.x, bp.y, bp.z, 0u32, 0.0f32, 0u32)
+                                marrow.WorldWrite.redstone_set_sided(bp.dim, bp.x, bp.y, bp.z, [0u8; 6], [0u8; 6])
+                                let _ = marrow.WorldWrite.set_block_flags(bp.dim, bp.x, bp.y, bp.z, 0u32,
+                                    marrow.SET_BLOCK_UPDATE_NEIGHBORS | marrow.SET_BLOCK_UPDATE_CLIENTS | marrow.SET_BLOCK_SUPPRESS_DROPS)
+                                mimics_out.push(MimicEntry { pos: bp, state_name: "", is_router: false })
+                                if cfg.extruder_sound {
+                                    if marrow.WorldRead.block_sounds(cur_sid) is .Some(bs) {
+                                        router_play_sound(r, bp, bs.break_hash, 1.0f32, 0.5f32 + nd.to_f32() * 0.1f32)
+                                    }
+                                }
+                                did = true
+                            } else if is_state_air(cur_sid) || (cur_bf.flags & marrow.BLOCK_FLUID_ANY) != 0u32 {
+                                did = true
+                            }
+                        }
+                    }
+                },
+                .Fluid1 => {
+                    let tgt: ModuleTarget = ModuleTarget { pos: adj, face: opp, label: "" }
+                    did = exec_fluid_module(mut w, mut rc, ids, mut r, md, tgt)
+                },
+                .Fluid2 => {
+                    let ts: Vec<ModuleTarget> = valid_targets_sorted(cfg, r, mk, range, md, false)
+                    if !ts.is_empty() {
+                        did = exec_fluid_module(mut w, mut rc, ids, mut r, md, ts[0u64])
+                    }
+                },
+                .EnergyOutput => {
+                    if r.energy_cap > 0i64 && r.energy > 0i64 {
+                        let want: i64 = if r.energy_xfer < r.energy { r.energy_xfer } else { r.energy }
+                        let moved: i64 = target_energy_insert(mut w, ids, r.pos, adj, opp, want)
+                        if moved > 0i64 {
+                            let _ = router_energy_extract(mut r, moved, false, false)
+                            did = true
+                        }
+                    }
+                },
+                .EnergyDistributor => {
+                    if r.energy_cap > 0i64 {
+                        let ts: Vec<ModuleTarget> = valid_targets_sorted(cfg, r, mk, range, md, false)
+                        let nt: i64 = ts.len().to_i64()
+                        if nt > 0i64 {
+                            let do_beam: bool = r.muffler_count < 2i32
+                            if md.params.dist_dir == .ToRouter {
+                                let per: i64 = (r.energy_cap - r.energy) / nt
+                                let cap_per: i64 = if per > r.energy_xfer { r.energy_xfer } else { per }
+                                if cap_per > 0i64 {
+                                    let ti: u64 = 0u64
+                                    while ti < ts.len() {
+                                        let got: i64 = target_energy_extract(mut w, ids, r.pos, ts[ti].pos, ts[ti].face, cap_per)
+                                        if got > 0i64 {
+                                            let _ = router_energy_insert(mut r, got, false, false)
+                                            if do_beam { beams_out.push(make_beam(r, ts[ti].pos, 0xC040_A0E0u32, 0u64, 0i32, true, false)) }
+                                            did = true
+                                        }
+                                        ti += 1u64
+                                    }
+                                }
+                            } else {
+                                let per: i64 = r.energy / nt
+                                let cap_per: i64 = if per > r.energy_xfer { r.energy_xfer } else { per }
+                                if cap_per > 0i64 {
+                                    let ti: u64 = 0u64
+                                    while ti < ts.len() {
+                                        let sent: i64 = target_energy_insert(mut w, ids, r.pos, ts[ti].pos, ts[ti].face, cap_per)
+                                        if sent > 0i64 {
+                                            let _ = router_energy_extract(mut r, sent, false, false)
+                                            if do_beam { beams_out.push(make_beam(r, ts[ti].pos, 0xFF40_40E0u32, 0u64, 0i32, false, false)) }
+                                            did = true
+                                        }
+                                        ti += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .Player => {
+                    did = exec_player_module(mut rc, ids, cfg, mut r, md)
+                },
+                .Vacuum => {
+                    did = exec_vacuum_module(mut rc, ids, cfg, mut r, mi, md, range)
+                },
+                .Activator => {
+                    did = exec_activator_module(mut rc, ids, mut r, md, range)
+                },
+            }
+
+            if did {
+                if cost > 0i64 { let _ = router_energy_extract(mut r, cost, false, false) }
+                if filter_cycle_rr(ids, mut md) {
+                    let _ = write_module_to_saved(mut r.modules[mi], md)
+                    r.rev += 1u64
+                }
+                new_active = true
+                w.dirty = true
+                if md.params.termination == .Ran { break }
+            } else if md.params.termination == .NotRan {
+                break
+            }
+            mi += 1u64
+        }
+
+        if r.prev_can_emit || r.can_emit {
+            let changed: bool = false
+            let f: u64 = 0u64
+            while f < 6u64 {
+                let wv: u8 = if r.can_emit { new_weak[f] } else { 0u8 }
+                let sv: u8 = if r.can_emit { new_strong[f] } else { 0u8 }
+                if r.rs_weak[f] != wv || r.rs_strong[f] != sv {
+                    r.rs_weak[f] = wv
+                    r.rs_strong[f] = sv
+                    changed = true
+                }
+                f += 1u64
+            }
+            if changed || (r.prev_can_emit && !r.can_emit) {
+                marrow.WorldWrite.redstone_set_sided(r.pos.dim, r.pos.x, r.pos.y, r.pos.z, r.rs_weak, r.rs_strong)
+            }
+        }
+    }
+
+    r.active = new_active
+    r.prev_can_emit = r.can_emit
+    if r.visual_active() != prev_vis {
+        router_sync_blockstate(mut rc, r)
+    }
+    router_sync_comparator(mut r)
+    r.executing = false
+}
+
+/// Advances one server tick for `r` (caller removes `r` from `w.routers` first and re-inserts after).
+pub fn tick_one_router(
+    mut w: MrWorld,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    cfg: MrConfig,
+    mut rng: u64,
+    mut r: RouterNode,
+    mut beams_out: Vec<BeamEvent>,
+    mut mimics_out: Vec<MimicEntry>,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if !r.ports_registered {
+        router_register_ports(r.pos)
+        r.ports_registered = true
+    }
+    if !is_pos_loaded(r.pos) { return }
+    if r.dirty_compile {
+        let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, cfg, w.global_tick)
+        if st_ch { router_sync_blockstate(mut rc, r) }
+        if camo_ch {
+            mimics_out.push(MimicEntry { pos: r.pos, state_name: r.camo_state.clone(), is_router: true })
+        }
+        router_sync_comparator(mut r)
+    }
+    r.counter += 1i32
+    r.pulse_counter += 1i32
+
+    if r.redstone == .Pulse {
+        if r.active_timer > 0i32 {
+            r.active_timer -= 1i32
+            if r.active_timer == 0i32 && r.active {
+                r.active = false
+                router_sync_blockstate(mut rc, r)
+            }
+        }
+    } else {
+        let tr: i32 = r.effective_tick_rate(cfg)
+        if r.counter >= tr {
+            router_alloc_fluid(mut r, cfg, r.counter)
+            execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, false, mut beams_out, mut mimics_out)
+            r.counter = 0i32
+        }
+    }
+
+    if r.eco_mode {
+        if r.active {
+            r.eco_counter = cfg.eco_timeout
+        } else if r.eco_counter > 0i32 {
+            r.eco_counter -= 1i32
+        }
+    }
+
+    if r.energy_cap > 0i64 && !r.buffer.is_empty() && r.energy_dir != .None {
+        let pw: bool = read_incoming_redstone(r.pos) > 0i32
+        if router_maybe_charge_buffer(mut r, pw) {
+            w.dirty = true
+        }
+    }
+}
+
+/// Checks for a rising redstone edge on `r` (called from `BEV_NEIGHBOR_CHANGED`).
+pub fn router_check_redstone_pulse(
+    mut w: MrWorld,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    cfg: MrConfig,
+    mut rng: u64,
+    mut r: RouterNode,
+    mut beams_out: Vec<BeamEvent>,
+    mut mimics_out: Vec<MimicEntry>,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    if r.dirty_compile {
+        let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, cfg, w.global_tick)
+        if st_ch { router_sync_blockstate(mut rc, r) }
+        if camo_ch { mimics_out.push(MimicEntry { pos: r.pos, state_name: r.camo_state.clone(), is_router: true }) }
+    }
+    let pw: i32 = read_incoming_redstone(r.pos)
+    r.redstone_power = pw
+    if !r.executing && (r.redstone == .Pulse || (r.has_pulsed_modules && r.redstone == .Always)) {
+        if pw > r.last_power && r.pulse_counter >= r.tick_rate {
+            let alloc_t: i32 = if r.pulse_counter < cfg.base_tick_rate { r.pulse_counter } else { cfg.base_tick_rate }
+            router_alloc_fluid(mut r, cfg, alloc_t)
+            execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut r, true, mut beams_out, mut mimics_out)
+            r.pulse_counter = 0i32
+            if r.active { r.active_timer = r.tick_rate }
+        }
+        r.last_power = pw
+    }
+}
