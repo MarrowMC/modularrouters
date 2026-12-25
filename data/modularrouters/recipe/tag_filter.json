@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:bulk_item_filter",
+    "minecraft:paper",
+    "#c:dyes/black"
+  ],
+  "result": {
+    "id": "modularrouters:tag_filter"
+  }
+}

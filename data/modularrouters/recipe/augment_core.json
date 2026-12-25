@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:blank_module",
+    "modularrouters:blank_upgrade"
+  ],
+  "result": {
+    "count": 4,
+    "id": "modularrouters:augment_core"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "G": "#c:nuggets/gold",
+    "L": "#c:gems/lapis",
+    "P": "minecraft:paper"
+  },
+  "pattern": [
+    "PPG",
+    "PLG",
+    " PG"
+  ],
+  "result": {
+    "count": 4,
+    "id": "modularrouters:blank_upgrade"
+  }
+}

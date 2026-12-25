@@ -1,0 +1,670 @@
+namespace modularrouters
+
+// Authoritative `RouterNode`, `TemplateFrameNode`, `BeamEvent`, and `MrWorld`
+// state + `MRW1` v1 persistence codec, upgrade/module compilation, security
+// checks, comparator math, sync-counter math, and buffer/fluid/energy ops.
+
+/// World save blob magic (`"MRW1"`).
+priv const MAGIC_WORLD: u32 = 0x3157_524Du32
+/// World save format version.
+priv const WORLD_VERSION: u16 = 1u16
+/// Maximum routers accepted when decoding a save blob.
+pub const MAX_SAVED_ROUTERS: u64 = 16_384u64
+/// Maximum template frames accepted when decoding a save blob.
+pub const MAX_SAVED_FRAMES: u64 = 65_536u64
+/// Save blob key for `MrWorld`.
+pub fn world_save_key() -> u64 { id_hash_str("modularrouters:world_v1") }
+
+/// One in-world item/energy transfer beam emitted by a router.
+@derive(Copy, Eq)
+pub struct BeamEvent {
+    /// Dimension ID.
+    pub dim: i32
+    /// Router block position.
+    pub src: DimPos
+    /// Target block position.
+    pub dst: DimPos
+    /// Beam color in `0xRRGGBBAA`.
+    pub rgba: u32
+    /// Optional flying item hash (`0` for energy-only beams).
+    pub item_hash: u64
+    /// Optional flying item count (`0` when no item).
+    pub item_count: u8
+    /// `true` when flying from `dst` to `src` (pull).
+    pub reversed: bool
+    /// `true` for Sender Mk3 fading beam.
+    pub fade: bool
+    /// Total lifetime in client ticks.
+    pub duration: u16
+}
+
+/// Authoritative state of one placed `modularrouters:template_frame` (Extruder Mk2).
+pub struct TemplateFrameNode {
+    /// Block position.
+    pub pos: DimPos
+    /// Canonical block-state string being mimicked.
+    pub camo_state: str
+    /// Whether `Mimic Augment` was active when extruded.
+    pub extended_mimic: bool
+}
+
+/// Authoritative state of one placed `modularrouters:modular_router`.
+pub struct RouterNode {
+    /// Block position.
+    pub pos: DimPos
+    /// Horizontal facing (`DIR_NORTH..=DIR_EAST`).
+    pub facing: u8
+    /// Whether the router did work on its last execution.
+    pub active: bool
+    /// Countdown ticks to clear `active` after a redstone pulse.
+    pub active_timer: i32
+    /// Whether any installed Detector Module enables redstone emission.
+    pub can_emit: bool
+    /// Previous `can_emit` value (to clear neighbors on Detector removal).
+    pub prev_can_emit: bool
+    /// Router-level redstone mode.
+    pub redstone: RedstoneMode
+    /// Eco mode toggle.
+    pub eco_mode: bool
+    /// Remaining active ticks before Eco Mode sleeps.
+    pub eco_counter: i32
+    /// Tick counter toward `effective_tick_rate`.
+    pub counter: i32
+    /// Ticks since last pulse execution.
+    pub pulse_counter: i32
+    /// Previous incoming redstone level (`0..=15`).
+    pub last_power: i32
+    /// Cached incoming redstone level (`-1` = unknown).
+    pub redstone_power: i32
+    /// `true` when a Sync Upgrade is installed.
+    pub has_sync: bool
+    /// Sync Upgrade tuned tick offset.
+    pub tuned_sync: i32
+    /// `true` when any installed module uses `RedstoneMode.Pulse`.
+    pub has_pulsed_modules: bool
+    /// Stored FE energy.
+    pub energy: i64
+    /// Compiled FE capacity (`energy_upgrades * fe_per_energy_upgrade`).
+    pub energy_cap: i64
+    /// Compiled FE/t transfer rate.
+    pub energy_xfer: i64
+    /// Buffer-item energy transfer direction.
+    pub energy_dir: EnergyDir
+    /// Compiled items per execution (`1 << min(6, stack_upgrades)`).
+    pub items_per_tick: i32
+    /// Compiled base tick rate (before Eco Mode).
+    pub tick_rate: i32
+    /// Compiled fluid transfer rate (mB/t).
+    pub fluid_xfer_rate: i32
+    /// Remaining inbound fluid transfer allowance (mB).
+    pub fluid_rem_in: i32
+    /// Remaining outbound fluid transfer allowance (mB).
+    pub fluid_rem_out: i32
+    /// Installed Muffler Upgrade count (`0..=3`).
+    pub muffler_count: i32
+    /// Installed Blast Upgrade count (`0..=1+`).
+    pub blast_count: i32
+    /// Installed Speed Upgrade count.
+    pub speed_count: i32
+    /// Installed Stack Upgrade count.
+    pub stack_count: i32
+    /// Installed Fluid Upgrade count.
+    pub fluid_count: i32
+    /// Installed Energy Upgrade count.
+    pub energy_upg_count: i32
+    /// Active camouflage block-state string (`""` when uncamouflaged).
+    pub camo_state: str
+    /// Placing player (owner for protection checks & Security fallback).
+    pub owner: OwnerInfo
+    /// `true` when a Security Upgrade is installed.
+    pub has_security: bool
+    /// Permitted player UUIDs (union of Security Upgrade owner + trusted players).
+    pub permitted: Vec<Uuid128>
+    /// Single-slot item buffer.
+    pub buffer: SavedStack
+    /// 9 module slots.
+    pub modules: Vec<SavedStack>
+    /// 5 upgrade slots.
+    pub upgrades: Vec<SavedStack>
+    /// Per-absolute-face Extruder extension distance (`0..=5`).
+    pub ext_dist: [i32; 6]
+    /// Per-module-slot round-robin cursor (Creative / Distributor).
+    pub mod_rr_pos: [u32; 9]
+    /// Per-module-slot cached last matching inventory slot.
+    pub mod_last_slot: [u32; 9]
+    /// Per-module-slot buffered fractional XP (Vacuum XP mode).
+    pub mod_xp_buf: [i32; 9]
+    /// Per-module-slot Activator entity round-robin index.
+    pub mod_entity_idx: [u32; 9]
+    /// Currently emitted per-outward-face weak redstone signal (`0..=15`).
+    pub rs_weak: [u8; 6]
+    /// Currently emitted per-outward-face strong redstone signal (`0..=15`).
+    pub rs_strong: [u8; 6]
+    /// Last published comparator level (`255` = never published).
+    pub last_comparator: u8
+    /// `true` when modules/upgrades need recompilation.
+    pub dirty_compile: bool
+    /// `true` when `PortBus` endpoints need registration/sync.
+    pub ports_registered: bool
+    /// `true` while `execute_router_modules` is running (prevents pulse recursion).
+    pub executing: bool
+    /// Monotonic revision bumped on any GUI-visible change.
+    pub rev: u64
+}
+
+/// Creates a fresh `RouterNode` at `pos` with horizontal `facing`.
+pub fn RouterNode.new(pos: DimPos, facing: u8) -> RouterNode {
+    let f: u8 = if facing >= 2u8 && facing <= 5u8 { facing } else { DIR_NORTH }
+    RouterNode {
+        pos: pos,
+        facing: f,
+        active: false,
+        active_timer: 0i32,
+        can_emit: false,
+        prev_can_emit: false,
+        redstone: .Always,
+        eco_mode: false,
+        eco_counter: 100i32,
+        counter: 0i32,
+        pulse_counter: 20i32,
+        last_power: 0i32,
+        redstone_power: -1i32,
+        has_sync: false,
+        tuned_sync: 0i32,
+        has_pulsed_modules: false,
+        energy: 0i64,
+        energy_cap: 0i64,
+        energy_xfer: 0i64,
+        energy_dir: .FromRouter,
+        items_per_tick: 1i32,
+        tick_rate: 20i32,
+        fluid_xfer_rate: 50i32,
+        fluid_rem_in: 1000i32,
+        fluid_rem_out: 1000i32,
+        muffler_count: 0i32,
+        blast_count: 0i32,
+        speed_count: 0i32,
+        stack_count: 0i32,
+        fluid_count: 0i32,
+        energy_upg_count: 0i32,
+        camo_state: "",
+        owner: OwnerInfo.empty(),
+        has_security: false,
+        permitted: Vec.new<Uuid128>(),
+        buffer: SavedStack.empty(),
+        modules: empty_stacks(N_MODULE_SLOTS),
+        upgrades: empty_stacks(N_UPGRADE_SLOTS),
+        ext_dist: [0i32; 6],
+        mod_rr_pos: [0u32; 9],
+        mod_last_slot: [0u32; 9],
+        mod_xp_buf: [0i32; 9],
+        mod_entity_idx: [0u32; 9],
+        rs_weak: [0u8; 6],
+        rs_strong: [0u8; 6],
+        last_comparator: 255u8,
+        dirty_compile: true,
+        ports_registered: false,
+        executing: false,
+        rev: 1u64,
+    }
+}
+
+/// Returns effective tick rate (accounting for Eco Mode).
+@budget(max_heap_allocs: 0)
+pub fn RouterNode.effective_tick_rate(r: RouterNode, cfg: MrConfig) -> i32 {
+    if r.eco_mode && r.eco_counter <= 0i32 { cfg.low_power_tick_rate } else { r.tick_rate }
+}
+
+/// Returns `true` when the router's front `active` blockstate should be visually lit.
+@budget(max_heap_allocs: 0)
+pub fn RouterNode.visual_active(r: RouterNode) -> bool {
+    r.active && r.muffler_count < 3i32
+}
+
+/// Computes the canonical `modularrouters:modular_router[...]` blockstate string.
+pub fn RouterNode.state_string(r: RouterNode) -> str {
+    let act: str = if r.visual_active() { "true" } else { "false" }
+    let em: str = if r.can_emit { "true" } else { "false" }
+    "modularrouters:modular_router[active=${act},can_emit=${em},facing=${dir_name(r.facing)}]"
+}
+
+/// Computes vanilla comparator output (`0..=15`) for the 1-slot buffer.
+@budget(max_heap_allocs: 0)
+pub fn comparator_for_slot(count: i32, max_stack: i32) -> u8 {
+    if count <= 0i32 { return 0u8 }
+    let ms: i32 = if max_stack <= 0i32 { 64i32 } else { max_stack }
+    let c: i32 = if count > ms { ms } else { count }
+    let v: i32 = 1i32 + (c * 14i32) / ms
+    clamp_i32(v, 1i32, 15i32).to_u8()
+}
+
+/// Computes `counter` offset for a Sync Upgrade (matches upstream `calculateSyncCounter`).
+@budget(max_heap_allocs: 0)
+pub fn calc_sync_counter(global_tick: u64, tick_rate: i32, tuned: i32) -> i32 {
+    let tr: i32 = if tick_rate < 1i32 { 1i32 } else { tick_rate }
+    let ct: i32 = (global_tick % tr.to_u64()).to_i32()
+    let tu: i32 = ((tuned % tr) + tr) % tr
+    let delta: i32 = tu - ct
+    if delta <= 0i32 { delta += tr }
+    tr - delta
+}
+
+/// Returns `true` when `player_uuid` is permitted to open/edit `r` (or holds an `override_card`).
+@budget(max_heap_allocs: 0)
+pub fn RouterNode.is_permitted_uuid(r: RouterNode, player_uuid: Uuid128, holds_override: bool) -> bool {
+    if !r.has_security || r.permitted.is_empty() { return true }
+    if holds_override { return true }
+    if !uuid_is_set(player_uuid) { return false }
+    let i: u64 = 0u64
+    while i < r.permitted.len() {
+        if r.permitted[i] == player_uuid { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_unique_uuid(mut xs: Vec<Uuid128>, u: Uuid128) {
+    if !uuid_is_set(u) { return }
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == u { return }
+        i += 1u64
+    }
+    xs.push(u)
+}
+
+/// Recompiles upgrades and module flags on `r`. Returns `(camo_changed, state_changed)`.
+pub fn router_compile(mut r: RouterNode, ids: IdCache, cfg: MrConfig, global_tick: u64) -> (bool, bool) {
+    let prev_camo: str = r.camo_state.clone()
+    let prev_vis: bool = r.visual_active()
+    let prev_emit: bool = r.can_emit
+
+    r.muffler_count = 0i32
+    r.blast_count = 0i32
+    r.speed_count = 0i32
+    r.stack_count = 0i32
+    r.fluid_count = 0i32
+    r.energy_upg_count = 0i32
+    r.has_sync = false
+    r.tuned_sync = 0i32
+    r.camo_state = ""
+    r.has_security = false
+    r.permitted.clear()
+
+    let ui: u64 = 0u64
+    while ui < r.upgrades.len() {
+        if !r.upgrades[ui].is_empty() {
+            let cnt: i32 = r.upgrades[ui].count
+            if ids.upgrade_of(r.upgrades[ui].item_hash) is .Some(uk) {
+                match uk {
+                    .Blast => r.blast_count += cnt,
+                    .Muffler => r.muffler_count += cnt,
+                    .Speed => r.speed_count += cnt,
+                    .Stack => r.stack_count += cnt,
+                    .Fluid => r.fluid_count += cnt,
+                    .Energy => r.energy_upg_count += cnt,
+                    .Camouflage => {
+                        let ud: UpgradeData = read_upgrade_from_mcp1(r.upgrades[ui].mcp1.view_of())
+                        if !ud.camo_state.is_empty() { r.camo_state = ud.camo_state }
+                    },
+                    .Sync => {
+                        let ud: UpgradeData = read_upgrade_from_mcp1(r.upgrades[ui].mcp1.view_of())
+                        r.has_sync = true
+                        r.tuned_sync = ud.sync_tuning % (if cfg.base_tick_rate > 0i32 { cfg.base_tick_rate } else { 20i32 })
+                    },
+                    .Security => {
+                        let ud: UpgradeData = read_upgrade_from_mcp1(r.upgrades[ui].mcp1.view_of())
+                        r.has_security = true
+                        // Always include Security Upgrade owner (and router owner if upgrade is unowned)
+                        // plus all trusted players so an owner can never lock themselves out.
+                        if uuid_is_set(ud.owner.uuid) {
+                            push_unique_uuid(mut r.permitted, ud.owner.uuid)
+                        } else if uuid_is_set(r.owner.uuid) {
+                            push_unique_uuid(mut r.permitted, r.owner.uuid)
+                        }
+                        let ti: u64 = 0u64
+                        while ti < ud.trusted.len() {
+                            push_unique_uuid(mut r.permitted, ud.trusted[ti].uuid)
+                            ti += 1u64
+                        }
+                    },
+                }
+            }
+        }
+        ui += 1u64
+    }
+
+    let sh: u32 = clamp_i32(r.stack_count, 0i32, 6i32).to_u32()
+    r.items_per_tick = (1u32 << sh).to_i32()
+    let raw_tr: i32 = cfg.base_tick_rate - cfg.ticks_per_upgrade * r.speed_count
+    r.tick_rate = clamp_i32(raw_tr, cfg.hard_min_tick_rate, cfg.base_tick_rate)
+    let raw_fl: i64 = cfg.fluid_base_rate.to_i64() + r.fluid_count.to_i64() * cfg.mb_per_fluid_upgrade.to_i64()
+    r.fluid_xfer_rate = clamp_i64(raw_fl, 1i64, cfg.fluid_max_rate.to_i64()).to_i32()
+
+    r.energy_cap = r.energy_upg_count.to_i64() * cfg.fe_per_energy_upgrade.to_i64()
+    r.energy_xfer = r.energy_upg_count.to_i64() * cfg.fe_xfer_per_energy_upgrade.to_i64()
+    if r.energy > r.energy_cap { r.energy = r.energy_cap }
+    if r.energy < 0i64 { r.energy = 0i64 }
+
+    r.can_emit = false
+    r.has_pulsed_modules = false
+    let mi: u64 = 0u64
+    while mi < r.modules.len() {
+        if !r.modules[mi].is_empty() {
+            if ids.module_of(r.modules[mi].item_hash) is .Some(mk) {
+                if mk == .Detector { r.can_emit = true }
+                let md: ModuleData = read_module_from_mcp1(r.modules[mi].mcp1.view_of())
+                if md.effective_redstone(ids) == .Pulse { r.has_pulsed_modules = true }
+            }
+        }
+        mi += 1u64
+    }
+
+    if r.has_sync {
+        r.counter = calc_sync_counter(global_tick, r.tick_rate, r.tuned_sync)
+    }
+    r.dirty_compile = false
+    r.rev += 1u64
+    let camo_changed: bool = r.camo_state != prev_camo
+    let state_changed: bool = r.visual_active() != prev_vis || r.can_emit != prev_emit
+    (camo_changed, state_changed)
+}
+
+/// Allocates per-cycle fluid transfer allowance (matches upstream `allocateFluidTransfer`).
+@budget(max_heap_allocs: 0)
+pub fn router_alloc_fluid(mut r: RouterNode, cfg: MrConfig, ticks: i32) {
+    let max_t: i64 = cfg.base_tick_rate.to_i64() * r.fluid_xfer_rate.to_i64()
+    let add: i64 = (if ticks < 0i32 { 0i64 } else { ticks.to_i64() }) * r.fluid_xfer_rate.to_i64()
+    r.fluid_rem_in = clamp_i64(r.fluid_rem_in.to_i64() + add, 0i64, max_t).to_i32()
+    r.fluid_rem_out = clamp_i64(r.fluid_rem_out.to_i64() + add, 0i64, max_t).to_i32()
+}
+
+/// Inserts up to `stack.count` into `r.buffer` (respecting `max_stack`). Returns count inserted.
+pub fn router_buffer_insert(mut r: RouterNode, stack: SavedStack, max_stack: i32, simulate: bool) -> i32 {
+    if stack.is_empty() || max_stack <= 0i32 { return 0i32 }
+    let ms: i32 = clamp_i32(max_stack, 1i32, 99i32)
+    if r.buffer.is_empty() {
+        let take: i32 = if stack.count < ms { stack.count } else { ms }
+        if !simulate {
+            r.buffer = stack.with_count(take)
+            r.rev += 1u64
+        }
+        return take
+    }
+    if !saved_same_item_and_meta(r.buffer, stack) { return 0i32 }
+    let space: i32 = ms - r.buffer.count
+    if space <= 0i32 { return 0i32 }
+    let take: i32 = if stack.count < space { stack.count } else { space }
+    if !simulate {
+        r.buffer.count += take
+        r.rev += 1u64
+    }
+    take
+}
+
+/// Extracts up to `max_count` from `r.buffer`. Returns the extracted `SavedStack`.
+pub fn router_buffer_extract(mut r: RouterNode, max_count: i32, simulate: bool) -> SavedStack {
+    if r.buffer.is_empty() || max_count <= 0i32 { return SavedStack.empty() }
+    let take: i32 = if max_count < r.buffer.count { max_count } else { r.buffer.count }
+    let out: SavedStack = r.buffer.with_count(take)
+    if !simulate {
+        r.buffer.count -= take
+        if r.buffer.count <= 0i32 { r.buffer = SavedStack.empty() }
+        r.rev += 1u64
+    }
+    out
+}
+
+/// Inserts up to `amount` FE into `r` (capped by `energy_xfer` when `rate_limit` is `true`).
+@budget(max_heap_allocs: 0)
+pub fn router_energy_insert(mut r: RouterNode, amount: i64, rate_limit: bool, simulate: bool) -> i64 {
+    if amount <= 0i64 || r.energy_cap <= 0i64 { return 0i64 }
+    let space: i64 = r.energy_cap - r.energy
+    if space <= 0i64 { return 0i64 }
+    let lim: i64 = if rate_limit && r.energy_xfer < amount { r.energy_xfer } else { amount }
+    let moved: i64 = if lim < space { lim } else { space }
+    if moved > 0i64 && !simulate {
+        r.energy += moved
+        r.rev += 1u64
+    }
+    moved
+}
+
+/// Extracts up to `amount` FE from `r` (capped by `energy_xfer` when `rate_limit` is `true`).
+@budget(max_heap_allocs: 0)
+pub fn router_energy_extract(mut r: RouterNode, amount: i64, rate_limit: bool, simulate: bool) -> i64 {
+    if amount <= 0i64 || r.energy <= 0i64 { return 0i64 }
+    let lim: i64 = if rate_limit && r.energy_xfer < amount { r.energy_xfer } else { amount }
+    let moved: i64 = if lim < r.energy { lim } else { r.energy }
+    if moved > 0i64 && !simulate {
+        r.energy -= moved
+        r.rev += 1u64
+    }
+    moved
+}
+
+/// Transfers FE between `r`'s energy buffer and a `marrow:energy` item in `r.buffer`.
+pub fn router_maybe_charge_buffer(mut r: RouterNode, powered: bool) -> bool {
+    if r.energy_cap <= 0i64 || r.buffer.is_empty() || r.energy_dir == .None { return false }
+    if !rs_mode_should_run(r.redstone, powered, false) { return false }
+    let .Some((item_e, item_cap)) = inspect_item_energy(r.buffer) else { return false }
+    match r.energy_dir {
+        .FromRouter => {
+            if item_cap <= 0i64 || item_e >= item_cap || r.energy <= 0i64 { return false }
+            let want: i64 = item_cap - item_e
+            let moved: i64 = router_energy_extract(mut r, want, true, true)
+            if moved <= 0i64 { return false }
+            if set_item_energy(mut r.buffer, item_e + moved) {
+                let _ = router_energy_extract(mut r, moved, true, false)
+                r.rev += 1u64
+                return true
+            }
+            false
+        },
+        .ToRouter => {
+            if item_e <= 0i64 || r.energy >= r.energy_cap { return false }
+            let moved: i64 = router_energy_insert(mut r, item_e, true, true)
+            if moved <= 0i64 { return false }
+            if set_item_energy(mut r.buffer, item_e - moved) {
+                let _ = router_energy_insert(mut r, moved, true, false)
+                r.rev += 1u64
+                return true
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Builds a `SavedRouterData` snapshot when breaking `r`. Returns `(saved, spilled_buffer)`.
+/// Normal buffer stacks are kept inline on the dropped router item; nested `modular_router`
+/// stacks or oversized `MCP1` payloads (`> MAX_INLINE_BUFFER_MCP1`) spill into the world to
+/// prevent recursive NBT bombs.
+pub fn router_to_saved_drop(r: RouterNode, ids: IdCache) -> (SavedRouterData, SavedStack) {
+    let keep_inline: bool = !r.buffer.is_empty()
+        && r.buffer.item_hash != ids.router
+        && r.buffer.mcp1.len() <= MAX_INLINE_BUFFER_MCP1
+    let inline_buf: SavedStack = if keep_inline { r.buffer.clone_stack() } else { SavedStack.empty() }
+    let spill_buf: SavedStack = if !keep_inline && !r.buffer.is_empty() { r.buffer.clone_stack() } else { SavedStack.empty() }
+    let sd: SavedRouterData = SavedRouterData {
+        redstone: r.redstone,
+        eco_mode: r.eco_mode,
+        energy_dir: r.energy_dir,
+        energy: r.energy,
+        buffer: move inline_buf,
+        modules: clone_stacks(r.modules),
+        upgrades: clone_stacks(r.upgrades),
+    }
+    (sd, spill_buf)
+}
+
+/// Applies a `SavedRouterData` from a placed `modular_router` item onto `r`.
+pub fn router_apply_saved(mut r: RouterNode, sd: SavedRouterData) {
+    r.redstone = sd.redstone
+    r.eco_mode = sd.eco_mode
+    r.energy_dir = sd.energy_dir
+    r.energy = if sd.energy < 0i64 { 0i64 } else { sd.energy }
+    r.buffer = sd.buffer.clone_stack()
+    r.modules = clone_stacks(sd.modules)
+    r.upgrades = clone_stacks(sd.upgrades)
+    r.dirty_compile = true
+    r.rev += 1u64
+}
+
+/// All authoritative Modular Routers world state.
+pub struct MrWorld {
+    /// Placed Modular Routers indexed by `DimPos`.
+    pub routers: Map<DimPos, RouterNode>
+    /// Placed Extruder Mk2 Template Frames indexed by `DimPos`.
+    pub frames: Map<DimPos, TemplateFrameNode>
+    /// Monotonic global server tick counter (used by Sync Upgrade).
+    pub global_tick: u64
+    /// `true` when unsaved mutations exist.
+    pub dirty: bool
+}
+
+/// Creates an empty `MrWorld`.
+pub fn MrWorld.new() -> MrWorld {
+    MrWorld {
+        routers: Map.new<DimPos, RouterNode>(),
+        frames: Map.new<DimPos, TemplateFrameNode>(),
+        global_tick: 0u64,
+        dirty: false,
+    }
+}
+
+/// Encodes `MrWorld` into canonical `MRW1` v1 bytes.
+pub fn encode_world(w: MrWorld) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u32_le(MAGIC_WORLD)
+    b.push_u16_le(WORLD_VERSION)
+    b.push_u64_le(w.global_tick)
+
+    let rkeys: [DimPos] = w.routers.keys_view()
+    let rn: u64 = if rkeys.len() > MAX_SAVED_ROUTERS { MAX_SAVED_ROUTERS } else { rkeys.len() }
+    b.push_u32_le(rn.to_u32())
+    let i: u64 = 0u64
+    while i < rn {
+        let k: DimPos = rkeys[i]
+        if w.routers.get_view(k) is .Some(r) {
+            wr_dpos(mut b, r.pos)
+            b.push_byte(r.facing)
+            wr_bool(mut b, r.active)
+            wr_i32(mut b, r.active_timer)
+            b.push_byte(rs_mode_to_u8(r.redstone))
+            wr_bool(mut b, r.eco_mode)
+            wr_i32(mut b, r.eco_counter)
+            wr_i32(mut b, r.counter)
+            wr_i64(mut b, r.energy)
+            b.push_byte(energy_dir_to_u8(r.energy_dir))
+            wr_owner(mut b, r.owner)
+            wr_stack(mut b, r.buffer)
+            wr_stack_vec(mut b, r.modules)
+            wr_stack_vec(mut b, r.upgrades)
+            let fi: u64 = 0u64
+            while fi < 6u64 { wr_i32(mut b, r.ext_dist[fi]); fi += 1u64 }
+            let mi: u64 = 0u64
+            while mi < 9u64 {
+                b.push_u32_le(r.mod_rr_pos[mi])
+                wr_i32(mut b, r.mod_xp_buf[mi])
+                mi += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    let fkeys: [DimPos] = w.frames.keys_view()
+    let fn_cnt: u64 = if fkeys.len() > MAX_SAVED_FRAMES { MAX_SAVED_FRAMES } else { fkeys.len() }
+    b.push_u32_le(fn_cnt.to_u32())
+    let j: u64 = 0u64
+    while j < fn_cnt {
+        let k: DimPos = fkeys[j]
+        if w.frames.get_view(k) is .Some(tf) {
+            wr_dpos(mut b, tf.pos)
+            wr_str(mut b, tf.camo_state, MAX_STATE_NAME_BYTES)
+            wr_bool(mut b, tf.extended_mimic)
+        }
+        j += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `MRW1` v1 bytes into `MrWorld`, failing closed (`.None`) on any truncation or corruption.
+pub fn decode_world(src: [u8]) -> Option<MrWorld> {
+    let c: ByteCur = cur_new()
+    let .Some(magic) = rd_u32(src, mut c) else { return .None }
+    if magic != MAGIC_WORLD { return .None }
+    let .Some(ver) = rd_u16(src, mut c) else { return .None }
+    if ver != WORLD_VERSION { return .None }
+    let .Some(gt) = rd_u64(src, mut c) else { return .None }
+    let .Some(rn32) = rd_u32(src, mut c) else { return .None }
+    let rn: u64 = rn32.to_u64()
+    if rn > MAX_SAVED_ROUTERS { return .None }
+
+    let w: MrWorld = MrWorld.new()
+    w.global_tick = gt
+    let i: u64 = 0u64
+    while i < rn {
+        let .Some(pos) = rd_dpos(src, mut c) else { return .None }
+        let .Some(facing) = rd_u8(src, mut c) else { return .None }
+        let .Some(act) = rd_bool(src, mut c) else { return .None }
+        let .Some(at) = rd_i32(src, mut c) else { return .None }
+        let .Some(rs) = rd_u8(src, mut c) else { return .None }
+        let .Some(eco) = rd_bool(src, mut c) else { return .None }
+        let .Some(ec) = rd_i32(src, mut c) else { return .None }
+        let .Some(ctr) = rd_i32(src, mut c) else { return .None }
+        let .Some(en) = rd_i64(src, mut c) else { return .None }
+        let .Some(ed) = rd_u8(src, mut c) else { return .None }
+        if facing < 2u8 || facing > 5u8 || rs > 4u8 || ed > 2u8 || en < 0i64 { return .None }
+        let .Some(own) = rd_owner(src, mut c) else { return .None }
+        let .Some(buf) = rd_stack(src, mut c, 99i32) else { return .None }
+        let .Some(mods) = rd_stack_vec(src, mut c, N_MODULE_SLOTS, 64i32) else { return .None }
+        let .Some(upgs) = rd_stack_vec(src, mut c, N_UPGRADE_SLOTS, 64i32) else { return .None }
+        let r: RouterNode = RouterNode.new(pos, facing)
+        r.active = act
+        r.active_timer = clamp_i32(at, 0i32, 72_000i32)
+        r.redstone = rs_mode_from_u8(rs)
+        r.eco_mode = eco
+        r.eco_counter = clamp_i32(ec, 0i32, 72_000i32)
+        r.counter = clamp_i32(ctr, 0i32, 72_000i32)
+        r.energy = en
+        r.energy_dir = energy_dir_from_u8(ed)
+        r.owner = own
+        r.buffer = buf
+        r.modules = mods
+        r.upgrades = upgs
+        let fi: u64 = 0u64
+        while fi < 6u64 {
+            let .Some(d) = rd_i32(src, mut c) else { return .None }
+            if d < 0i32 || d > 256i32 { return .None }
+            r.ext_dist[fi] = d
+            fi += 1u64
+        }
+        let mi: u64 = 0u64
+        while mi < 9u64 {
+            let .Some(rrp) = rd_u32(src, mut c) else { return .None }
+            let .Some(xpb) = rd_i32(src, mut c) else { return .None }
+            if xpb < 0i32 || xpb > 1_000_000i32 { return .None }
+            r.mod_rr_pos[mi] = rrp
+            r.mod_xp_buf[mi] = xpb
+            mi += 1u64
+        }
+        r.dirty_compile = true
+        let _ = w.routers.insert(pos, move r)
+        i += 1u64
+    }
+
+    let .Some(fn32) = rd_u32(src, mut c) else { return .None }
+    let fn_cnt: u64 = fn32.to_u64()
+    if fn_cnt > MAX_SAVED_FRAMES { return .None }
+    let j: u64 = 0u64
+    while j < fn_cnt {
+        let .Some(pos) = rd_dpos(src, mut c) else { return .None }
+        let .Some(cs) = rd_str(src, mut c, MAX_STATE_NAME_BYTES) else { return .None }
+        let .Some(em) = rd_bool(src, mut c) else { return .None }
+        let _ = w.frames.insert(pos, TemplateFrameNode { pos: pos, camo_state: move cs, extended_mimic: em })
+        j += 1u64
+    }
+    if c.pos != src.len() { return .None }
+    .Some(move w)
+}

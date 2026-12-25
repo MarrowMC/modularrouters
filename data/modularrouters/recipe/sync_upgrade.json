@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "modularrouters:blank_upgrade",
+    "R": "#c:dusts/redstone",
+    "S": "#c:stones",
+    "T": "minecraft:redstone_torch"
+  },
+  "pattern": [
+    "RST",
+    "RBR"
+  ],
+  "result": {
+    "count": 16,
+    "id": "modularrouters:sync_upgrade"
+  }
+}

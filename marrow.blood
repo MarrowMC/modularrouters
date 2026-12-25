@@ -1,0 +1,59 @@
+// Unofficial Marrow port of desht/ModularRouters (MIT, MC26.4-master 26.4.1.1).
+// Not made by, endorsed by, or affiliated with Des Herriott (desht) or upstream contributors.
+Mod {
+    id: "modularrouters"
+    name: "Modular Routers (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Both
+    sdk: "^0.3.7"
+    mc: ["26.4.1"]
+    license: "MIT"
+    description: "Flexible item, fluid, and energy routing with one Modular Router block, 22 pluggable modules, 9 upgrades, 11 augments, and 5 smart filters. Unofficial Marrow port of desht/ModularRouters (26.4.1.1)."
+    icon: "assets/modularrouters/icon.png"
+    homepage: "https://github.com/MarrowMC/modularrouters"
+    issues: "https://github.com/MarrowMC/modularrouters/issues"
+    repo: "https://github.com/MarrowMC/modularrouters"
+    authors: ["MarrowMC", "Des Herriott (desht)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/modularrouters" },
+        Credit { name: "Des Herriott (desht, upstream)", role: "Author", homepage: "https://github.com/desht/ModularRouters" },
+        Credit { name: "Ridanisaurus (upstream 16x16 textures)", role: "Artist", homepage: "https://github.com/desht/ModularRouters/pull/103" },
+        Credit { name: "Reitanna Seishin (CC0 thud.ogg)", role: "Contributor", homepage: "https://freesound.org/people/Reitanna/sounds/332661/" }
+    ]
+    links: [
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/modular-routers" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/modular-routers" }
+    ]
+    has_config_screen: true
+    update_checker: true
+    namespaces: ["modularrouters"]
+    caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ClientTick,
+        .ServerTick,
+        .Input,
+        .PlayerJoin,
+        .PlayerLeave,
+        .BlockPlace,
+        .BlockBreak,
+        .BlockInteract,
+        .BlockAttack,
+        .BlockEvent,
+        .EntityInteract,
+        .WorldLoad,
+        .WorldSave,
+        .WorldRenderInstanced,
+        .Hud2d,
+        .NetC2s,
+        .NetS2c,
+        .ItemAction,
+        .ItemTooltip,
+        .ConfigReload,
+        .ScreenLifecycle,
+        .PortIo,
+        .CraftEval,
+    ]
+    deps: []
+}

@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:diamond_chestplate",
+    "H": "minecraft:diamond_helmet",
+    "P": "modularrouters:puller_module_2",
+    "S": "modularrouters:sender_module_3",
+    "Z": "minecraft:wither_skeleton_skull"
+  },
+  "pattern": [
+    " H ",
+    "SZP",
+    " C "
+  ],
+  "result": {
+    "id": "modularrouters:player_module"
+  }
+}

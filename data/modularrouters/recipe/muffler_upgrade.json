@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "modularrouters:blank_upgrade",
+    "W": "#minecraft:wool"
+  },
+  "pattern": [
+    " W ",
+    "WBW",
+    " W "
+  ],
+  "result": {
+    "count": 4,
+    "id": "modularrouters:muffler_upgrade"
+  }
+}

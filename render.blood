@@ -1,0 +1,423 @@
+namespace modularrouters
+
+// Client-side 3D world rendering (`on_world_render_instanced`) and `Gpu.set_block_mimic`
+// synchronization:
+// 1. Item & energy transfer beams (`Gpu.line_draw`, pulsing, fading for Sender Mk3)
+//    plus interpolated spinning 3D flying items (`Gpu.world_item_draw`).
+// 2. Held targeted-module highlight (`ModuleTargetRenderer`): translucent X-ray
+//    faces (brighter on the bound face) + `BEAM_NO_DEPTH` wireframe box.
+// 3. Held router/module/upgrade camouflaged-router highlight within 16 blocks.
+// 4. `Gpu.set_block_mimic` sync for camouflaged routers and Extruder Mk2 template frames.
+
+/// Maximum active client beams kept simultaneously.
+pub const MAX_CLIENT_BEAMS: u64 = 256u64
+/// Maximum X-ray quads emitted in a single `Gpu.vfx_draw` call.
+priv const MAX_QUADS_PER_DRAW: u64 = 256u64
+
+/// One live client-side animated beam.
+@derive(Copy)
+pub struct ActiveBeam {
+    /// Beam descriptor from S2C.
+    pub ev: BeamEvent
+    /// Elapsed client ticks.
+    pub age: u16
+}
+
+/// One client-tracked block mimic (camouflaged router or template frame).
+pub struct ClientMimic {
+    /// Canonical block-state string.
+    pub state_name: str
+    /// `true` when this block is a camouflaged `modular_router`.
+    pub is_router: bool
+    /// `true` once pushed to `Gpu.set_block_mimic`.
+    pub applied: bool
+}
+
+/// Reusable 3D render state and scratch buffers (zero steady-state heap churn).
+pub struct RenderState {
+    /// Active item/energy beams.
+    pub beams: Vec<ActiveBeam>
+    /// Tracked block mimics.
+    pub mimics: Map<DimPos, ClientMimic>
+    /// Pending mimic positions to clear on the GPU.
+    pub pending_clear: Vec<DimPos>
+    /// `true` to call `Gpu.clear_block_mimics()` and re-apply all entries.
+    pub reset_mimics: bool
+    /// `true` when at least one entry in `mimics` has `applied == false`.
+    pub mimics_dirty: bool
+    /// Scratch line segments (beams + wireframes).
+    pub lines: Vec<marrow.BeamSegment>
+    /// Scratch X-ray 24-byte `RibbonVertex` buffer.
+    pub xray_verts: Vec<u8>
+    /// Scratch X-ray triangle indices.
+    pub xray_idx: Vec<u32>
+    /// Scratch 3D flying item instances.
+    pub world_items: Vec<marrow.WorldItemInstance>
+}
+
+/// Creates a fresh `RenderState`.
+pub fn RenderState.new() -> RenderState {
+    RenderState {
+        beams: Vec.new<ActiveBeam>(),
+        mimics: Map.new<DimPos, ClientMimic>(),
+        pending_clear: Vec.new<DimPos>(),
+        reset_mimics: false,
+        mimics_dirty: false,
+        lines: Vec.new<marrow.BeamSegment>(),
+        xray_verts: Vec.new<u8>(),
+        xray_idx: Vec.new<u32>(),
+        world_items: Vec.new<marrow.WorldItemInstance>(),
+    }
+}
+
+/// Clears all client beams and schedules a full mimic clear.
+pub fn RenderState.reset(mut rs: RenderState) {
+    rs.beams.clear()
+    rs.mimics = Map.new<DimPos, ClientMimic>()
+    rs.pending_clear.clear()
+    rs.reset_mimics = true
+    rs.mimics_dirty = false
+    rs.lines.clear()
+    rs.xray_verts.clear()
+    rs.xray_idx.clear()
+    rs.world_items.clear()
+}
+
+/// Advances active beam lifetimes by 1 client tick and prunes expired beams.
+pub fn RenderState.tick_beams(mut rs: RenderState) {
+    let i: u64 = 0u64
+    while i < rs.beams.len() {
+        rs.beams[i].age += 1u16
+        if rs.beams[i].age >= rs.beams[i].ev.duration {
+            let last: u64 = rs.beams.len() - 1u64
+            if i != last { rs.beams[i] = rs.beams[last] }
+            let _ = try { rs.beams.pop()? } catch { NotFound { .. } => break }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Queues incoming S2C `BeamEvent`s (bounded to `MAX_CLIENT_BEAMS`).
+pub fn RenderState.push_beams(mut rs: RenderState, incoming: Vec<BeamEvent>) {
+    let i: u64 = 0u64
+    while i < incoming.len() {
+        if rs.beams.len() >= MAX_CLIENT_BEAMS {
+            rs.beams[i % MAX_CLIENT_BEAMS] = ActiveBeam { ev: incoming[i], age: 0u16 }
+        } else {
+            rs.beams.push(ActiveBeam { ev: incoming[i], age: 0u16 })
+        }
+        i += 1u64
+    }
+}
+
+/// Applies an incoming S2C `Mimics` packet (actual `Gpu.set_block_mimic` runs on render thread).
+pub fn RenderState.apply_mimic_packet(mut rs: RenderState, reset: bool, entries: Vec<MimicEntry>) {
+    if reset {
+        rs.mimics = Map.new<DimPos, ClientMimic>()
+        rs.pending_clear.clear()
+        rs.reset_mimics = true
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let p: DimPos = entries[i].pos
+        if entries[i].state_name.is_empty() {
+            let _ = rs.mimics.remove(p)
+            rs.pending_clear.push(p)
+        } else {
+            let _ = rs.mimics.insert(p, ClientMimic {
+                state_name: entries[i].state_name.clone(),
+                is_router: entries[i].is_router,
+                applied: false,
+            })
+            rs.mimics_dirty = true
+        }
+        i += 1u64
+    }
+}
+
+/// Flushes pending `Gpu.set_block_mimic` updates on the client render thread.
+pub fn flush_block_mimics(mut rs: RenderState, mut rc: RegistryCache) needs { marrow.Gpu, marrow.WorldRead } {
+    if rs.reset_mimics {
+        let _ = marrow.Gpu.clear_block_mimics()
+        rs.reset_mimics = false
+        rs.pending_clear.clear()
+        let keys: [DimPos] = rs.mimics.keys_view()
+        let kcopy: Vec<DimPos> = Vec.with_capacity<DimPos>(keys.len())
+        let ki: u64 = 0u64
+        while ki < keys.len() { kcopy.push(keys[ki]); ki += 1u64 }
+        let j: u64 = 0u64
+        while j < kcopy.len() {
+            if rs.mimics.remove(kcopy[j]) is .Some(cm) {
+                cm.applied = false
+                let _ = rs.mimics.insert(kcopy[j], move cm)
+            }
+            j += 1u64
+        }
+        rs.mimics_dirty = !rs.mimics.is_empty()
+    }
+    if !rs.pending_clear.is_empty() {
+        let i: u64 = 0u64
+        while i < rs.pending_clear.len() {
+            let p: DimPos = rs.pending_clear[i]
+            let _ = marrow.Gpu.set_block_mimic(p.dim, p.x, p.y, p.z, 0u32)
+            i += 1u64
+        }
+        rs.pending_clear.clear()
+    }
+    if !rs.mimics_dirty { return }
+    let keys: [DimPos] = rs.mimics.keys_view()
+    let kcopy: Vec<DimPos> = Vec.with_capacity<DimPos>(keys.len())
+    let ki: u64 = 0u64
+    while ki < keys.len() { kcopy.push(keys[ki]); ki += 1u64 }
+    let still_dirty: bool = false
+    let i: u64 = 0u64
+    while i < kcopy.len() {
+        let p: DimPos = kcopy[i]
+        if rs.mimics.remove(p) is .Some(cm) {
+            if !cm.applied {
+                let sid: u32 = rc.resolve_state(cm.state_name)
+                if sid != 0u32 && marrow.Gpu.set_block_mimic(p.dim, p.x, p.y, p.z, sid) {
+                    cm.applied = true
+                } else if sid == 0u32 {
+                    still_dirty = true
+                }
+            }
+            let _ = rs.mimics.insert(p, move cm)
+        }
+        i += 1u64
+    }
+    rs.mimics_dirty = still_dirty
+}
+
+/// Converts `0xRRGGBBAA` to little-endian `0xAABBGGRR` for `RGBA8_UNORM` GPU buffers.
+@budget(max_heap_allocs: 0)
+pub fn rgba_to_abgr(rgba: u32) -> u32 {
+    let r: u32 = (rgba >> 24u32) & 0xFFu32
+    let g: u32 = (rgba >> 16u32) & 0xFFu32
+    let b: u32 = (rgba >> 8u32) & 0xFFu32
+    let a: u32 = rgba & 0xFFu32
+    (a << 24u32) | (b << 16u32) | (g << 8u32) | r
+}
+
+priv fn push_seg(mut out: Vec<marrow.BeamSegment>, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, c0: u32, c1: u32, width: f32, flags: u16) {
+    out.push(marrow.BeamSegment {
+        rel_start: [x0, y0, z0],
+        width: width,
+        rel_end: [x1, y1, z1],
+        glow_or_dash: 0.0f32,
+        rgba_start: c0,
+        rgba_end: c1,
+        uv_flags: [flags, 0u16, 0u16, 0u16],
+    })
+}
+
+priv fn emit_wire_box(mut out: Vec<marrow.BeamSegment>, cam: marrow.CameraPose, pos: DimPos, pad: f64, rgba: u32, width_px: f32, no_depth: bool) {
+    let x0: f32 = (pos.x.to_f64() - pad - cam.x).to_f32()
+    let y0: f32 = (pos.y.to_f64() - pad - cam.y).to_f32()
+    let z0: f32 = (pos.z.to_f64() - pad - cam.z).to_f32()
+    let x1: f32 = (pos.x.to_f64() + 1.0f64 + pad - cam.x).to_f32()
+    let y1: f32 = (pos.y.to_f64() + 1.0f64 + pad - cam.y).to_f32()
+    let z1: f32 = (pos.z.to_f64() + 1.0f64 + pad - cam.z).to_f32()
+    let c: u32 = rgba_to_abgr(rgba)
+    let fl: u16 = marrow.BEAM_PIXEL_WIDTH | (if no_depth { marrow.BEAM_NO_DEPTH } else { 0u16 })
+    push_seg(mut out, x0, y0, z0, x1, y0, z0, c, c, width_px, fl)
+    push_seg(mut out, x1, y0, z0, x1, y0, z1, c, c, width_px, fl)
+    push_seg(mut out, x1, y0, z1, x0, y0, z1, c, c, width_px, fl)
+    push_seg(mut out, x0, y0, z1, x0, y0, z0, c, c, width_px, fl)
+    push_seg(mut out, x0, y1, z0, x1, y1, z0, c, c, width_px, fl)
+    push_seg(mut out, x1, y1, z0, x1, y1, z1, c, c, width_px, fl)
+    push_seg(mut out, x1, y1, z1, x0, y1, z1, c, c, width_px, fl)
+    push_seg(mut out, x0, y1, z1, x0, y1, z0, c, c, width_px, fl)
+    push_seg(mut out, x0, y0, z0, x0, y1, z0, c, c, width_px, fl)
+    push_seg(mut out, x1, y0, z0, x1, y1, z0, c, c, width_px, fl)
+    push_seg(mut out, x1, y0, z1, x1, y1, z1, c, c, width_px, fl)
+    push_seg(mut out, x0, y0, z1, x0, y1, z1, c, c, width_px, fl)
+}
+
+priv fn push_vfx_vert(mut out: Vec<u8>, x: f32, y: f32, z: f32, abgr: u32) {
+    let base: u64 = out.len()
+    let k: u64 = 0u64
+    while k < 24u64 { out.push(0u8); k += 1u64 }
+    wire.put_u32_le(mut out, base, x.to_bits())
+    wire.put_u32_le(mut out, base + 4u64, y.to_bits())
+    wire.put_u32_le(mut out, base + 8u64, z.to_bits())
+    wire.put_u32_le(mut out, base + 12u64, 0u32)
+    wire.put_u32_le(mut out, base + 16u64, 0u32)
+    wire.put_u32_le(mut out, base + 20u64, abgr)
+}
+
+priv fn push_quad(mut verts: Vec<u8>, mut idxs: Vec<u32>,
+    x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32,
+    x2: f32, y2: f32, z2: f32, x3: f32, y3: f32, z3: f32, rgba: u32) {
+    if verts.len() / 96u64 >= MAX_QUADS_PER_DRAW { return }
+    let bv: u32 = (verts.len() / 24u64).to_u32()
+    let c: u32 = rgba_to_abgr(rgba)
+    push_vfx_vert(mut verts, x0, y0, z0, c)
+    push_vfx_vert(mut verts, x1, y1, z1, c)
+    push_vfx_vert(mut verts, x2, y2, z2, c)
+    push_vfx_vert(mut verts, x3, y3, z3, c)
+    idxs.push(bv); idxs.push(bv + 1u32); idxs.push(bv + 2u32)
+    idxs.push(bv); idxs.push(bv + 2u32); idxs.push(bv + 3u32)
+}
+
+priv fn emit_xray_box(mut verts: Vec<u8>, mut idxs: Vec<u32>, cam: marrow.CameraPose, pos: DimPos, pad: f64, base_rgba: u32, hi_face: u8) {
+    let x0: f32 = (pos.x.to_f64() - pad - cam.x).to_f32()
+    let y0: f32 = (pos.y.to_f64() - pad - cam.y).to_f32()
+    let z0: f32 = (pos.z.to_f64() - pad - cam.z).to_f32()
+    let x1: f32 = (pos.x.to_f64() + 1.0f64 + pad - cam.x).to_f32()
+    let y1: f32 = (pos.y.to_f64() + 1.0f64 + pad - cam.y).to_f32()
+    let z1: f32 = (pos.z.to_f64() + 1.0f64 + pad - cam.z).to_f32()
+    let rgb: u32 = base_rgba & 0xFFFF_FF00u32
+    let lo: u32 = rgb | 0x38u32
+    let hi: u32 = rgb | 0x90u32
+    // Down (0), Up (1), North (2), South (3), West (4), East (5)
+    push_quad(mut verts, mut idxs, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, if hi_face == 0u8 { hi } else { lo })
+    push_quad(mut verts, mut idxs, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, if hi_face == 1u8 { hi } else { lo })
+    push_quad(mut verts, mut idxs, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, if hi_face == 2u8 { hi } else { lo })
+    push_quad(mut verts, mut idxs, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, if hi_face == 3u8 { hi } else { lo })
+    push_quad(mut verts, mut idxs, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, if hi_face == 4u8 { hi } else { lo })
+    push_quad(mut verts, mut idxs, x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, if hi_face == 5u8 { hi } else { lo })
+}
+
+/// Renders all Modular Routers 3D world effects for the current frame.
+pub fn render_world_3d(
+    mut rs: RenderState,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    cfg: MrConfig,
+    client_tick: u64,
+) needs { marrow.Gpu, marrow.WorldRead } {
+    flush_block_mimics(mut rs, mut rc)
+    rs.lines.clear()
+    rs.xray_verts.clear()
+    rs.xray_idx.clear()
+    rs.world_items.clear()
+
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let cur_dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let pulse_phase: f64 = ((client_tick % 40u64).to_f64()) / 40.0f64
+    let pulse_w: f32 = 3.0f32 + (std.f64.sin(pulse_phase * 6.2831853f64) * 1.0f64).to_f32()
+
+    // 1. Active item & energy beams + spinning 3D flying items.
+    let bi: u64 = 0u64
+    while bi < rs.beams.len() {
+        let ab: ActiveBeam = rs.beams[bi]
+        let ev: BeamEvent = ab.ev
+        if ev.dim == cur_dim {
+            let t0: f64 = (ab.age.to_f64() + 0.5f64) / (if ev.duration == 0u16 { 1.0f64 } else { ev.duration.to_f64() })
+            let t: f64 = if t0 < 0.0f64 { 0.0f64 } else if t0 > 1.0f64 { 1.0f64 } else { t0 }
+            let sx: f64 = (if ev.reversed { ev.dst.x } else { ev.src.x }).to_f64() + 0.5f64
+            let sy: f64 = (if ev.reversed { ev.dst.y } else { ev.src.y }).to_f64() + 0.5f64
+            let sz: f64 = (if ev.reversed { ev.dst.z } else { ev.src.z }).to_f64() + 0.5f64
+            let ex: f64 = (if ev.reversed { ev.src.x } else { ev.dst.x }).to_f64() + 0.5f64
+            let ey: f64 = (if ev.reversed { ev.src.y } else { ev.dst.y }).to_f64() + 0.5f64
+            let ez: f64 = (if ev.reversed { ev.src.z } else { ev.dst.z }).to_f64() + 0.5f64
+            let alpha: u32 = if ev.fade {
+                ((1.0f64 - t) * 220.0f64).to_u32()
+            } else {
+                ev.rgba & 0xFFu32
+            }
+            let c0: u32 = rgba_to_abgr((ev.rgba & 0xFFFF_FF00u32) | alpha)
+            let c1: u32 = if ev.fade { rgba_to_abgr(ev.rgba & 0xFFFF_FF00u32) } else { c0 }
+            push_seg(
+                mut rs.lines,
+                (sx - cam.x).to_f32(), (sy - cam.y).to_f32(), (sz - cam.z).to_f32(),
+                (ex - cam.x).to_f32(), (ey - cam.y).to_f32(), (ez - cam.z).to_f32(),
+                c0, c1, pulse_w, marrow.BEAM_PIXEL_WIDTH,
+            )
+            if cfg.render_flying_items && ev.item_hash != 0u64 && rs.world_items.len() < 256u64 {
+                let ix: f64 = sx + (ex - sx) * t
+                let iy: f64 = sy + (ey - sy) * t
+                let iz: f64 = sz + (ez - sz) * t
+                let half_ang: f64 = (t * 3.14159265f64)
+                let qy: f32 = std.f64.sin(half_ang).to_f32()
+                let qw: f32 = std.f64.cos(half_ang).to_f32()
+                let sc: f32 = if ev.fade { (0.45f64 * (1.0f64 - t * 0.7f64)).to_f32() } else { 0.45f32 }
+                rs.world_items.push(marrow.WorldItemInstance {
+                    item_hash: ev.item_hash,
+                    meta_id: 0u32,
+                    display_ctx: marrow.ITEM_DISPLAY_GROUND,
+                    space: marrow.WORLD_ITEM_SPACE_WORLD,
+                    block_light: 15u8,
+                    sky_light: 15u8,
+                    pos: [ix, iy, iz],
+                    quat: [0.0f32, qy, 0.0f32, qw],
+                    scale: [sc, sc, sc],
+                    flags: marrow.WORLD_ITEM_FLAG_AUTO_LIGHT | marrow.WORLD_ITEM_FLAG_MIN_LIGHT,
+                    pad: 0u16,
+                })
+            }
+        }
+        bi += 1u64
+    }
+
+    // 2. Held targeted-module target highlights & held-MR-item camouflaged router highlights.
+    let sel: u32 = marrow.WorldRead.player_selected_slot(marrow.LOCAL_PLAYER_ID.to_u64())
+    let main_sh: marrow.StackHandle = if sel <= marrow.PLAYER_MAX_HOTBAR_SLOT {
+        marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, sel.to_u16())
+    } else {
+        marrow.stack_handle_empty()
+    }
+    let off_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, PLAYER_OFFHAND_SLOT)
+    if !marrow.stack_handle_is_empty(main_sh) {
+        if ids.module_of(main_sh.key.bits) is .Some(mk) {
+            if module_is_targeted(mk) {
+                let mid: u32 = stack_meta_id(main_sh)
+                if mid != 0u32 && mid != marrow.META_ID_INVALID {
+                    if read_host_mcp1(mid) is .Some(raw) {
+                        let md: ModuleData = read_module_from_mcp1(raw.view_of())
+                        let col: u32 = module_target_rgba(mk)
+                        let line_col: u32 = (col & 0xFFFF_FF00u32) | 0xE8u32
+                        let ti: u64 = 0u64
+                        while ti < md.targets.len() {
+                            if md.targets[ti].pos.dim == cur_dim {
+                                emit_xray_box(mut rs.xray_verts, mut rs.xray_idx, cam, md.targets[ti].pos, 0.008f64, col, md.targets[ti].face)
+                                emit_wire_box(mut rs.lines, cam, md.targets[ti].pos, 0.01f64, line_col, 2.5f32, true)
+                            }
+                            ti += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let show_camo: bool = cfg.held_shows_camo && (
+        (!marrow.stack_handle_is_empty(main_sh) && ids.shows_camo_when_held(main_sh.key.bits))
+        || (!marrow.stack_handle_is_empty(off_sh) && ids.shows_camo_when_held(off_sh.key.bits))
+    )
+    if show_camo && !rs.mimics.is_empty() {
+        let pp: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+        let keys: [DimPos] = rs.mimics.keys_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let p: DimPos = keys[ki]
+            if p.dim == cur_dim {
+                if rs.mimics.get_view(p) is .Some(cm) {
+                    if cm.is_router {
+                        let dx: f64 = p.x.to_f64() + 0.5f64 - pp.x
+                        let dy: f64 = p.y.to_f64() + 0.5f64 - pp.y
+                        let dz: f64 = p.z.to_f64() + 0.5f64 - pp.z
+                        if dx * dx + dy * dy + dz * dz < CAMO_HIGHLIGHT_DIST_SQ {
+                            emit_xray_box(mut rs.xray_verts, mut rs.xray_idx, cam, p, 0.01f64, 0x40C0_FF60u32, 255u8)
+                            emit_wire_box(mut rs.lines, cam, p, 0.012f64, 0x40C0_FFE8u32, 2.5f32, true)
+                        }
+                    }
+                }
+            }
+            ki += 1u64
+        }
+    }
+
+    // 3. Flush GPU calls.
+    if !rs.xray_verts.is_empty() {
+        let _ = marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_XRAY, 0u32, rs.xray_verts.view_of(), rs.xray_idx.view_of())
+    }
+    if !rs.lines.is_empty() {
+        marrow.Gpu.line_draw(rs.lines.view_of(), false)
+    }
+    if !rs.world_items.is_empty() {
+        let _ = marrow.Gpu.world_item_draw(rs.world_items.view_of())
+    }
+}

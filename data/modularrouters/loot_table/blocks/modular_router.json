@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:block",
+  "pools": [
+    {
+      "condition": {
+        "type": "minecraft:survives_explosion"
+      },
+      "entries": [
+        {
+          "type": "minecraft:item",
+          "name": "modularrouters:modular_router"
+        }
+      ],
+      "rolls": 1
+    }
+  ],
+  "random_sequence": "modularrouters:blocks/modular_router"
+}

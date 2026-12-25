@@ -1,0 +1,763 @@
+namespace modularrouters
+
+// Bounded, fail-closed C2S and S2C network protocol (`MRN1`), `MFLocator`
+// (for nested Router <-> Module <-> SmartFilter and Router <-> SyncUpgrade
+// navigation), and per-player C2S rate limiting.
+
+/// Maximum network packet buffer size (stays safely under Marrow's 64 KiB cap).
+pub const NET_BUF_BYTES: u64 = 49_152u64
+/// Maximum C2S packets accepted per player per 20-tick window.
+pub const RATE_MAX_PER_SEC: u32 = 120u32
+
+/// C2S channel hash.
+pub fn net_ch_c2s() -> u64 { id_hash_str("modularrouters:c2s") }
+/// S2C channel hash.
+pub fn net_ch_s2c() -> u64 { id_hash_str("modularrouters:s2c") }
+
+/// Per-player sliding-window rate bucket.
+@derive(Copy, Eq)
+pub struct RateBucket {
+    /// Start tick of the current 20-tick window.
+    pub window_tick: u64
+    /// Packets accepted in the current window.
+    pub count: u32
+}
+
+/// Returns `true` when the next packet is within the rate limit.
+@budget(max_heap_allocs: 0)
+pub fn rate_allow(mut rb: RateBucket, tick: u64) -> bool {
+    if tick < rb.window_tick || tick - rb.window_tick >= 20u64 {
+        rb.window_tick = tick
+        rb.count = 1u32
+        return true
+    }
+    if rb.count >= RATE_MAX_PER_SEC { return false }
+    rb.count += 1u32
+    true
+}
+
+/// Identifies where an open Router, Module, Smart Filter, or Sync Upgrade lives.
+@derive(Copy, Eq)
+pub enum LocatorKind {
+    /// No active screen.
+    None
+    /// Router block GUI at `pos`.
+    Router
+    /// Module held in player inventory `hand_slot`.
+    HeldModule
+    /// Module installed in router `pos` at `router_slot` (`0..8`).
+    RouterModule
+    /// Smart filter held in player inventory `hand_slot`.
+    HeldFilter
+    /// Smart filter inside a held module's `filter_slot` (`0..8`).
+    HeldModuleFilter
+    /// Smart filter inside a router module's `filter_slot` (`0..8`).
+    RouterModuleFilter
+    /// Sync Upgrade held in player inventory `hand_slot`.
+    HeldSync
+    /// Sync Upgrade installed in router `pos` at `router_slot` (`0..4`).
+    RouterSync
+}
+
+/// Concrete locator passed between server and client (server always re-validates!).
+@derive(Copy, Eq)
+pub struct MFLocator {
+    /// Locator kind.
+    pub kind: LocatorKind
+    /// Router position (for `Router*` kinds).
+    pub pos: DimPos
+    /// Player inventory slot (`0..=8` or `40`) for `Held*` kinds (locked while open!).
+    pub hand_slot: u16
+    /// Router module slot (`0..8`) or upgrade slot (`0..4`).
+    pub router_slot: u8
+    /// Module filter slot (`0..8`) for `*ModuleFilter` kinds.
+    pub filter_slot: u8
+}
+
+/// Empty `MFLocator`.
+@budget(max_heap_allocs: 0)
+pub fn MFLocator.none() -> MFLocator {
+    MFLocator { kind: .None, pos: dpos(0i32, 0i32, 0i32, 0i32), hand_slot: 0u16, router_slot: 0u8, filter_slot: 0u8 }
+}
+
+/// Returns `true` when `loc` is backed by a placed router block.
+@budget(max_heap_allocs: 0)
+pub fn MFLocator.is_router_backed(loc: MFLocator) -> bool {
+    match loc.kind { .Router | .RouterModule | .RouterModuleFilter | .RouterSync => true, _ => false }
+}
+
+/// Returns `true` when `loc` has a parent GUI (so the `Back` button should be shown).
+@budget(max_heap_allocs: 0)
+pub fn MFLocator.has_parent(loc: MFLocator) -> bool {
+    match loc.kind { .RouterModule | .HeldModuleFilter | .RouterModuleFilter | .RouterSync => true, _ => false }
+}
+
+/// Returns the locked player inventory slot when editing a held item (prevents move/drop/swap dupes!).
+@budget(max_heap_allocs: 0)
+pub fn MFLocator.locked_player_slot(loc: MFLocator) -> Option<u16> {
+    match loc.kind {
+        .HeldModule | .HeldFilter | .HeldModuleFilter | .HeldSync => .Some(loc.hand_slot),
+        _ => .None,
+    }
+}
+
+/// Returns the parent `MFLocator` for the `Back` button.
+@budget(max_heap_allocs: 0)
+pub fn MFLocator.parent(loc: MFLocator) -> MFLocator {
+    match loc.kind {
+        .RouterModule | .RouterSync => MFLocator { kind: .Router, pos: loc.pos, hand_slot: 0u16, router_slot: 0u8, filter_slot: 0u8 },
+        .RouterModuleFilter => MFLocator { kind: .RouterModule, pos: loc.pos, hand_slot: 0u16, router_slot: loc.router_slot, filter_slot: 0u8 },
+        .HeldModuleFilter => MFLocator { kind: .HeldModule, pos: loc.pos, hand_slot: loc.hand_slot, router_slot: 0u8, filter_slot: 0u8 },
+        _ => MFLocator.none(),
+    }
+}
+
+priv fn loc_kind_to_u8(k: LocatorKind) -> u8 {
+    match k {
+        .None => 0u8, .Router => 1u8, .HeldModule => 2u8, .RouterModule => 3u8,
+        .HeldFilter => 4u8, .HeldModuleFilter => 5u8, .RouterModuleFilter => 6u8,
+        .HeldSync => 7u8, .RouterSync => 8u8,
+    }
+}
+
+priv fn loc_kind_from_u8(v: u8) -> Option<LocatorKind> {
+    match v {
+        0u8 => .Some(.None), 1u8 => .Some(.Router), 2u8 => .Some(.HeldModule), 3u8 => .Some(.RouterModule),
+        4u8 => .Some(.HeldFilter), 5u8 => .Some(.HeldModuleFilter), 6u8 => .Some(.RouterModuleFilter),
+        7u8 => .Some(.HeldSync), 8u8 => .Some(.RouterSync), _ => .None,
+    }
+}
+
+/// Writes an `MFLocator`.
+pub fn wr_locator(mut b: std.bytes.Bytes, loc: MFLocator) {
+    b.push_byte(loc_kind_to_u8(loc.kind))
+    wr_dpos(mut b, loc.pos)
+    b.push_u16_le(loc.hand_slot)
+    b.push_byte(loc.router_slot)
+    b.push_byte(loc.filter_slot)
+}
+
+/// Reads and bounds-checks an `MFLocator`.
+@budget(max_heap_allocs: 0)
+pub fn rd_locator(src: [u8], mut c: ByteCur) -> Option<MFLocator> {
+    let .Some(k8) = rd_u8(src, mut c) else { return .None }
+    let .Some(k) = loc_kind_from_u8(k8) else { return .None }
+    let .Some(p) = rd_dpos(src, mut c) else { return .None }
+    let .Some(hs) = rd_u16(src, mut c) else { return .None }
+    let .Some(rs) = rd_u8(src, mut c) else { return .None }
+    let .Some(fs) = rd_u8(src, mut c) else { return .None }
+    if hs > PLAYER_OFFHAND_SLOT || rs >= 9u8 || fs >= 9u8 { return .None }
+    .Some(MFLocator { kind: k, pos: p, hand_slot: hs, router_slot: rs, filter_slot: fs })
+}
+
+/// Logical slot zone inside a Modular Routers GUI.
+pub const ZONE_PLAYER: u8 = 0u8
+/// Router 1-slot buffer.
+pub const ZONE_BUFFER: u8 = 1u8
+/// Router 9 module slots.
+pub const ZONE_MODULES: u8 = 2u8
+/// Router 5 upgrade slots.
+pub const ZONE_UPGRADES: u8 = 3u8
+/// Module 9 ghost filter slots.
+pub const ZONE_FILTER: u8 = 4u8
+/// Module 4 real augment slots.
+pub const ZONE_AUGMENTS: u8 = 5u8
+/// Extruder Mk2 9 ghost template slots.
+pub const ZONE_TEMPLATE: u8 = 6u8
+/// Bulk Item Filter 54 ghost slots.
+pub const ZONE_BULK: u8 = 7u8
+/// Mod/Tag filter 1 ghost sample slot.
+pub const ZONE_SAMPLE: u8 = 8u8
+
+/// Click action kind on a GUI slot.
+pub const CLICK_LEFT: u8 = 0u8
+/// Right-click (split / place one / increment template).
+pub const CLICK_RIGHT: u8 = 1u8
+/// Shift-click (quick move / clear ghost).
+pub const CLICK_SHIFT: u8 = 2u8
+/// Middle-click (configure module/filter/sync, or clone in Creative).
+pub const CLICK_MIDDLE: u8 = 3u8
+/// Number-key hotbar swap (`aux` = `0..8`).
+pub const CLICK_HOTBAR: u8 = 4u8
+/// Drop (`aux` = `0` one, `1` full stack).
+pub const CLICK_DROP: u8 = 5u8
+/// Double-click gather matching into carried stack.
+pub const CLICK_GATHER: u8 = 6u8
+
+/// Smart filter edit action.
+pub const FOP_ADD_STR: u8 = 0u8
+/// Remove string or inspection rule at `index`.
+pub const FOP_REMOVE_IDX: u8 = 1u8
+/// Clear all entries.
+pub const FOP_CLEAR: u8 = 2u8
+/// Add inspection rule (`subj`, `op`, `target`).
+pub const FOP_ADD_RULE: u8 = 3u8
+/// Toggle Inspection Filter `match_all`.
+pub const FOP_TOGGLE_MATCH_ALL: u8 = 4u8
+/// Bulk Item Filter: merge items from target inventory (when inside a router module).
+pub const FOP_BULK_MERGE: u8 = 5u8
+/// Bulk Item Filter: clear then load items from target inventory.
+pub const FOP_BULK_LOAD: u8 = 6u8
+
+/// Sub-GUI navigation action.
+pub const NAV_BACK: u8 = 0u8
+/// Open module slot `idx` from Router GUI.
+pub const NAV_ROUTER_MODULE: u8 = 1u8
+/// Open upgrade slot `idx` (Sync Upgrade) from Router GUI.
+pub const NAV_ROUTER_UPGRADE: u8 = 2u8
+/// Open smart filter slot `idx` from Module GUI.
+pub const NAV_MODULE_FILTER: u8 = 3u8
+
+/// Client-to-server packets.
+pub enum C2sPacket {
+    /// Slot interaction on the player's currently open session.
+    SlotClick { pub session_id: u32, pub zone: u8, pub slot: u8, pub action: u8, pub aux: u8 }
+    /// Update Router redstone, eco mode, and energy direction.
+    RouterSettings { pub session_id: u32, pub redstone: RedstoneMode, pub eco_mode: bool, pub energy_dir: EnergyDir }
+    /// Update active Module scalar settings.
+    ModuleSettings { pub session_id: u32, pub params: ModuleParams }
+    /// Navigate between Router, Module, Smart Filter, and Sync Upgrade GUIs.
+    Navigate { pub session_id: u32, pub nav: u8, pub idx: u8 }
+    /// Close active GUI and refund any carried stack.
+    CloseGui { pub session_id: u32 }
+    /// Edit active Smart Filter (Mod/Regex/Tag/Inspection/Bulk).
+    FilterEdit { pub session_id: u32, pub op: u8, pub idx: u8, pub text: str, pub rule: InspectRule }
+    /// Update active Sync Upgrade tuning value.
+    SyncTuning { pub session_id: u32, pub tuning: i32 }
+    /// Validate currently held module (left-click block or air; `hand`: `0`=main, `1`=offhand).
+    ValidateModule { pub hand: u8 }
+    /// Save common config (server enforces `perm_level >= 2`).
+    SaveCommonConfig { pub cfg: MrConfig }
+}
+
+/// Encodes a `MrConfig`'s common fields (for C2S/S2C sync).
+pub fn wr_common_config(mut b: std.bytes.Bytes, c: MrConfig) {
+    wr_i32(mut b, c.sender1_base); wr_i32(mut b, c.sender1_max)
+    wr_i32(mut b, c.sender2_base); wr_i32(mut b, c.sender2_max)
+    wr_i32(mut b, c.vacuum_base); wr_i32(mut b, c.vacuum_max)
+    wr_i32(mut b, c.extruder1_base); wr_i32(mut b, c.extruder1_max)
+    wr_i32(mut b, c.extruder2_base); wr_i32(mut b, c.extruder2_max)
+    wr_i32(mut b, c.puller2_base); wr_i32(mut b, c.puller2_max)
+    wr_i32(mut b, c.fluid2_base); wr_i32(mut b, c.fluid2_max)
+    let bits: u16 = 0u16
+    if c.sender_particles { bits |= 1u16 }
+    if c.puller_particles { bits |= 2u16 }
+    if c.placer_particles { bits |= 4u16 }
+    if c.breaker_particles { bits |= 8u16 }
+    if c.vacuum_particles { bits |= 16u16 }
+    if c.flinger_effects { bits |= 32u16 }
+    if c.extruder_sound { bits |= 64u16 }
+    if c.extruder_push_entities { bits |= 128u16 }
+    if c.breaker_harvest_limit { bits |= 256u16 }
+    if c.block_break_xp_drops { bits |= 512u16 }
+    b.push_u16_le(bits)
+    wr_i32(mut b, c.base_tick_rate)
+    wr_i32(mut b, c.ticks_per_upgrade)
+    wr_i32(mut b, c.hard_min_tick_rate)
+    wr_i32(mut b, c.eco_timeout)
+    wr_i32(mut b, c.low_power_tick_rate)
+    wr_i32(mut b, c.fluid_base_rate)
+    wr_i32(mut b, c.fluid_max_rate)
+    wr_i32(mut b, c.mb_per_fluid_upgrade)
+    wr_i32(mut b, c.fe_per_energy_upgrade)
+    wr_i32(mut b, c.fe_xfer_per_energy_upgrade)
+    let i: u64 = 0u64
+    while i < 22u64 { wr_i32(mut b, c.energy_costs[i]); i += 1u64 }
+    wr_i32(mut b, c.activator_attack_cost)
+    wr_f32(mut b, c.bleep_volume)
+    let bn: u64 = if c.dim_blacklist.len() > MAX_DIM_BLACKLIST { MAX_DIM_BLACKLIST } else { c.dim_blacklist.len() }
+    b.push_byte(bn.to_u8())
+    let bi: u64 = 0u64
+    while bi < bn { wr_str(mut b, c.dim_blacklist[bi], MAX_DIM_PATTERN_BYTES); bi += 1u64 }
+}
+
+/// Reads and clamps a `MrConfig`'s common fields (client fields stay default).
+pub fn rd_common_config(src: [u8], mut cur: ByteCur) -> Option<MrConfig> {
+    let c: MrConfig = MrConfig.default()
+    let .Some(v0) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v1) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v2) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v3) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v4) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v5) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v6) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v7) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v8) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v9) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v10) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v11) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v12) = rd_i32(src, mut cur) else { return .None }
+    let .Some(v13) = rd_i32(src, mut cur) else { return .None }
+    c.sender1_base = clamp_i32(v0, 1i32, 256i32); c.sender1_max = clamp_i32(v1, c.sender1_base, 256i32)
+    c.sender2_base = clamp_i32(v2, 1i32, 256i32); c.sender2_max = clamp_i32(v3, c.sender2_base, 256i32)
+    c.vacuum_base = clamp_i32(v4, 1i32, 64i32); c.vacuum_max = clamp_i32(v5, c.vacuum_base, 64i32)
+    c.extruder1_base = clamp_i32(v6, 1i32, 128i32); c.extruder1_max = clamp_i32(v7, c.extruder1_base, 128i32)
+    c.extruder2_base = clamp_i32(v8, 1i32, 128i32); c.extruder2_max = clamp_i32(v9, c.extruder2_base, 128i32)
+    c.puller2_base = clamp_i32(v10, 1i32, 256i32); c.puller2_max = clamp_i32(v11, c.puller2_base, 256i32)
+    c.fluid2_base = clamp_i32(v12, 1i32, 256i32); c.fluid2_max = clamp_i32(v13, c.fluid2_base, 256i32)
+    let .Some(bits) = rd_u16(src, mut cur) else { return .None }
+    c.sender_particles = (bits & 1u16) != 0u16
+    c.puller_particles = (bits & 2u16) != 0u16
+    c.placer_particles = (bits & 4u16) != 0u16
+    c.breaker_particles = (bits & 8u16) != 0u16
+    c.vacuum_particles = (bits & 16u16) != 0u16
+    c.flinger_effects = (bits & 32u16) != 0u16
+    c.extruder_sound = (bits & 64u16) != 0u16
+    c.extruder_push_entities = (bits & 128u16) != 0u16
+    c.breaker_harvest_limit = (bits & 256u16) != 0u16
+    c.block_break_xp_drops = (bits & 512u16) != 0u16
+    let .Some(r0) = rd_i32(src, mut cur) else { return .None }
+    let .Some(r1) = rd_i32(src, mut cur) else { return .None }
+    let .Some(r2) = rd_i32(src, mut cur) else { return .None }
+    let .Some(r3) = rd_i32(src, mut cur) else { return .None }
+    let .Some(r4) = rd_i32(src, mut cur) else { return .None }
+    let .Some(r5) = rd_i32(src, mut cur) else { return .None }
+    let .Some(r6) = rd_i32(src, mut cur) else { return .None }
+    let .Some(r7) = rd_i32(src, mut cur) else { return .None }
+    let .Some(r8) = rd_i32(src, mut cur) else { return .None }
+    let .Some(r9) = rd_i32(src, mut cur) else { return .None }
+    c.base_tick_rate = clamp_i32(r0, 1i32, 1200i32)
+    c.ticks_per_upgrade = clamp_i32(r1, 1i32, 1200i32)
+    c.hard_min_tick_rate = clamp_i32(r2, 1i32, c.base_tick_rate)
+    c.eco_timeout = clamp_i32(r3, 1i32, 72_000i32)
+    c.low_power_tick_rate = clamp_i32(r4, 1i32, 72_000i32)
+    c.fluid_base_rate = clamp_i32(r5, 1i32, 1_000_000i32)
+    c.fluid_max_rate = clamp_i32(r6, c.fluid_base_rate, 1_000_000i32)
+    c.mb_per_fluid_upgrade = clamp_i32(r7, 1i32, 1_000_000i32)
+    c.fe_per_energy_upgrade = clamp_i32(r8, 1i32, 10_000_000i32)
+    c.fe_xfer_per_energy_upgrade = clamp_i32(r9, 1i32, 10_000_000i32)
+    let i: u64 = 0u64
+    while i < 22u64 {
+        let .Some(ec) = rd_i32(src, mut cur) else { return .None }
+        c.energy_costs[i] = clamp_i32(ec, 0i32, 10_000_000i32)
+        i += 1u64
+    }
+    c.energy_costs[module_to_u8(.Creative).to_u64()] = 0i32
+    let .Some(aac) = rd_i32(src, mut cur) else { return .None }
+    c.activator_attack_cost = clamp_i32(aac, 0i32, 10_000_000i32)
+    let .Some(bv) = rd_f32_finite(src, mut cur) else { return .None }
+    c.bleep_volume = clamp_f32_finite(bv, 0.0f32, 2.0f32, 0.5f32)
+    let .Some(bn8) = rd_u8(src, mut cur) else { return .None }
+    let bn: u64 = bn8.to_u64()
+    if bn > MAX_DIM_BLACKLIST { return .None }
+    let bi: u64 = 0u64
+    while bi < bn {
+        let .Some(s) = rd_str(src, mut cur, MAX_DIM_PATTERN_BYTES) else { return .None }
+        if !s.is_empty() { c.dim_blacklist.push(move s) }
+        bi += 1u64
+    }
+    .Some(move c)
+}
+
+/// Encodes a `C2sPacket`.
+pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    match pkt {
+        .SlotClick { session_id, zone, slot, action, aux } => {
+            b.push_byte(1u8); b.push_u32_le(session_id)
+            b.push_byte(zone); b.push_byte(slot); b.push_byte(action); b.push_byte(aux)
+        },
+        .RouterSettings { session_id, redstone, eco_mode, energy_dir } => {
+            b.push_byte(2u8); b.push_u32_le(session_id)
+            b.push_byte(rs_mode_to_u8(redstone)); wr_bool(mut b, eco_mode); b.push_byte(energy_dir_to_u8(energy_dir))
+        },
+        .ModuleSettings { session_id, params } => {
+            b.push_byte(3u8); b.push_u32_le(session_id)
+            wr_module_params(mut b, params)
+        },
+        .Navigate { session_id, nav, idx } => {
+            b.push_byte(4u8); b.push_u32_le(session_id)
+            b.push_byte(nav); b.push_byte(idx)
+        },
+        .CloseGui { session_id } => {
+            b.push_byte(5u8); b.push_u32_le(session_id)
+        },
+        .FilterEdit { session_id, op, idx, text, rule } => {
+            b.push_byte(6u8); b.push_u32_le(session_id)
+            b.push_byte(op); b.push_byte(idx)
+            wr_str(mut b, text, MAX_STR_BYTES)
+            b.push_byte(insp_subj_to_u8(rule.subject))
+            b.push_byte(insp_op_to_u8(rule.op))
+            wr_i32(mut b, rule.target)
+        },
+        .SyncTuning { session_id, tuning } => {
+            b.push_byte(7u8); b.push_u32_le(session_id); wr_i32(mut b, tuning)
+        },
+        .ValidateModule { hand } => {
+            b.push_byte(8u8); b.push_byte(hand)
+        },
+        .SaveCommonConfig { cfg } => {
+            b.push_byte(9u8); wr_common_config(mut b, cfg)
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and strictly validates a `C2sPacket` (rejects trailing bytes, bad enums, `NaN`/Inf).
+pub fn decode_c2s(src: [u8]) -> Option<C2sPacket> {
+    let c: ByteCur = cur_new()
+    let .Some(tag) = rd_u8(src, mut c) else { return .None }
+    let pkt: C2sPacket = match tag {
+        1u8 => {
+            let .Some(sid) = rd_u32(src, mut c) else { return .None }
+            let .Some(z) = rd_u8(src, mut c) else { return .None }
+            let .Some(sl) = rd_u8(src, mut c) else { return .None }
+            let .Some(ac) = rd_u8(src, mut c) else { return .None }
+            let .Some(ax) = rd_u8(src, mut c) else { return .None }
+            if z > ZONE_SAMPLE || ac > CLICK_GATHER { return .None }
+            if ac == CLICK_HOTBAR && ax > 8u8 { return .None }
+            .SlotClick { session_id: sid, zone: z, slot: sl, action: ac, aux: ax }
+        },
+        2u8 => {
+            let .Some(sid) = rd_u32(src, mut c) else { return .None }
+            let .Some(rs) = rd_u8(src, mut c) else { return .None }
+            let .Some(eco) = rd_bool(src, mut c) else { return .None }
+            let .Some(ed) = rd_u8(src, mut c) else { return .None }
+            if rs > 4u8 || ed > 2u8 { return .None }
+            .RouterSettings { session_id: sid, redstone: rs_mode_from_u8(rs), eco_mode: eco, energy_dir: energy_dir_from_u8(ed) }
+        },
+        3u8 => {
+            let .Some(sid) = rd_u32(src, mut c) else { return .None }
+            let .Some(p) = rd_module_params(src, mut c) else { return .None }
+            .ModuleSettings { session_id: sid, params: p }
+        },
+        4u8 => {
+            let .Some(sid) = rd_u32(src, mut c) else { return .None }
+            let .Some(nav) = rd_u8(src, mut c) else { return .None }
+            let .Some(idx) = rd_u8(src, mut c) else { return .None }
+            if nav > NAV_MODULE_FILTER || idx >= 9u8 { return .None }
+            .Navigate { session_id: sid, nav: nav, idx: idx }
+        },
+        5u8 => {
+            let .Some(sid) = rd_u32(src, mut c) else { return .None }
+            .CloseGui { session_id: sid }
+        },
+        6u8 => {
+            let .Some(sid) = rd_u32(src, mut c) else { return .None }
+            let .Some(op) = rd_u8(src, mut c) else { return .None }
+            let .Some(idx) = rd_u8(src, mut c) else { return .None }
+            let .Some(txt) = rd_str(src, mut c, MAX_STR_BYTES) else { return .None }
+            let .Some(sb) = rd_u8(src, mut c) else { return .None }
+            let .Some(ro) = rd_u8(src, mut c) else { return .None }
+            let .Some(tg) = rd_i32(src, mut c) else { return .None }
+            if op > FOP_BULK_LOAD || sb > 5u8 || ro > 6u8 { return .None }
+            .FilterEdit {
+                session_id: sid, op: op, idx: idx, text: move txt,
+                rule: InspectRule { subject: insp_subj_from_u8(sb), op: insp_op_from_u8(ro), target: clamp_i32(tg, -1i32, 1_000_000i32) },
+            }
+        },
+        7u8 => {
+            let .Some(sid) = rd_u32(src, mut c) else { return .None }
+            let .Some(t) = rd_i32(src, mut c) else { return .None }
+            if t < 0i32 || t > 72_000i32 { return .None }
+            .SyncTuning { session_id: sid, tuning: t }
+        },
+        8u8 => {
+            let .Some(h) = rd_u8(src, mut c) else { return .None }
+            if h > 1u8 { return .None }
+            .ValidateModule { hand: h }
+        },
+        9u8 => {
+            let .Some(cfg) = rd_common_config(src, mut c) else { return .None }
+            .SaveCommonConfig { cfg: move cfg }
+        },
+        _ => return .None,
+    }
+    if c.pos != src.len() { return .None }
+    .Some(move pkt)
+}
+
+/// One client-synced block mimic entry (camouflaged router or Extruder Mk2 template frame).
+pub struct MimicEntry {
+    /// Block position.
+    pub pos: DimPos
+    /// Canonical block-state string (`""` = clear mimic).
+    pub state_name: str
+    /// `true` for a camouflaged `modular_router` (highlighted when holding MR item).
+    pub is_router: bool
+}
+
+/// Authoritative snapshot of any open Modular Routers GUI sent S2C.
+pub struct ScreenSnapshot {
+    /// Unique server-assigned session ID.
+    pub session_id: u32
+    /// Target `SCREEN_*` ID.
+    pub screen_id: u16
+    /// `true` to open/switch screen, `false` to refresh in place.
+    pub is_open: bool
+    /// Locator describing backing router/module/filter/upgrade.
+    pub loc: MFLocator
+    /// Router facing (for showing absolute compass directions inside Module GUI).
+    pub router_facing: u8
+    /// Router redstone mode.
+    pub router_rs: RedstoneMode
+    /// Router eco mode.
+    pub router_eco: bool
+    /// Router energy direction.
+    pub router_energy_dir: EnergyDir
+    /// Router stored FE.
+    pub router_energy: i64
+    /// Router FE capacity.
+    pub router_energy_cap: i64
+    /// Router FE/t transfer rate.
+    pub router_energy_xfer: i64
+    /// Router tick rate.
+    pub router_tick_rate: i32
+    /// Router items per tick.
+    pub router_ipt: i32
+    /// Router fluid transfer rate (mB/t).
+    pub router_fluid_rate: i32
+    /// Router 1-slot buffer (when `SCREEN_ROUTER`).
+    pub buffer: SavedStack
+    /// Router 9 module slots (when `SCREEN_ROUTER`).
+    pub modules: Vec<SavedStack>
+    /// Router 5 upgrade slots (when `SCREEN_ROUTER`).
+    pub upgrades: Vec<SavedStack>
+    /// Active module kind (when `SCREEN_MODULE`).
+    pub mod_kind: ModuleKind
+    /// Active module data (when `SCREEN_MODULE`).
+    pub mod_data: ModuleData
+    /// Active filter kind (when filter screen).
+    pub flt_kind: FilterKind
+    /// Active filter data (when filter screen).
+    pub flt_data: SmartFilterData
+    /// Sample ghost item (for Mod/Tag filter screens).
+    pub sample: SavedStack
+    /// Active Sync Upgrade tuning (when `SCREEN_SYNC_UPGRADE`).
+    pub sync_tuning: i32
+    /// Server-authoritative cursor-carried stack.
+    pub carried: SavedStack
+    /// Server-authoritative snapshot of player main+hotbar (`0..36`) to prevent stale-mirror flicker.
+    pub player_inv: Vec<SavedStack>
+}
+
+/// Returns an empty `ScreenSnapshot`.
+pub fn ScreenSnapshot.empty() -> ScreenSnapshot {
+    ScreenSnapshot {
+        session_id: 0u32,
+        screen_id: 0u16,
+        is_open: false,
+        loc: MFLocator.none(),
+        router_facing: DIR_NORTH,
+        router_rs: .Always,
+        router_eco: false,
+        router_energy_dir: .FromRouter,
+        router_energy: 0i64,
+        router_energy_cap: 0i64,
+        router_energy_xfer: 0i64,
+        router_tick_rate: 20i32,
+        router_ipt: 1i32,
+        router_fluid_rate: 50i32,
+        buffer: SavedStack.empty(),
+        modules: empty_stacks(N_MODULE_SLOTS),
+        upgrades: empty_stacks(N_UPGRADE_SLOTS),
+        mod_kind: .Sender1,
+        mod_data: ModuleData.default(),
+        flt_kind: .BulkItem,
+        flt_data: SmartFilterData.default(.Mod),
+        sample: SavedStack.empty(),
+        sync_tuning: 1i32,
+        carried: SavedStack.empty(),
+        player_inv: empty_stacks(36u64),
+    }
+}
+
+/// Server-to-client packets.
+pub enum S2cPacket {
+    /// Open or refresh a Modular Routers GUI.
+    Screen { pub snap: ScreenSnapshot }
+    /// Force-close the client's open Modular Routers GUI.
+    CloseScreen { pub session_id: u32 }
+    /// Batch of item/energy transfer beams.
+    Beams { pub beams: Vec<BeamEvent> }
+    /// Block mimic update (`reset == true` clears existing mimics first).
+    Mimics { pub reset: bool, pub entries: Vec<MimicEntry> }
+    /// Sync common server config to client.
+    Config { pub cfg: MrConfig }
+}
+
+/// Encodes an `S2cPacket`.
+pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    match pkt {
+        .Screen { snap } => {
+            b.push_byte(1u8)
+            b.push_u32_le(snap.session_id)
+            b.push_u16_le(snap.screen_id)
+            wr_bool(mut b, snap.is_open)
+            wr_locator(mut b, snap.loc)
+            b.push_byte(snap.router_facing)
+            b.push_byte(rs_mode_to_u8(snap.router_rs))
+            wr_bool(mut b, snap.router_eco)
+            b.push_byte(energy_dir_to_u8(snap.router_energy_dir))
+            wr_i64(mut b, snap.router_energy)
+            wr_i64(mut b, snap.router_energy_cap)
+            wr_i64(mut b, snap.router_energy_xfer)
+            wr_i32(mut b, snap.router_tick_rate)
+            wr_i32(mut b, snap.router_ipt)
+            wr_i32(mut b, snap.router_fluid_rate)
+            if snap.screen_id == SCREEN_ROUTER {
+                wr_stack(mut b, snap.buffer)
+                wr_stack_vec(mut b, snap.modules)
+                wr_stack_vec(mut b, snap.upgrades)
+            } else if snap.screen_id == SCREEN_MODULE {
+                b.push_byte(module_to_u8(snap.mod_kind))
+                let md_b: Vec<u8> = encode_module_data(snap.mod_data)
+                wr_blob(mut b, md_b.view_of())
+            } else if snap.screen_id == SCREEN_SYNC_UPGRADE {
+                wr_i32(mut b, snap.sync_tuning)
+            } else {
+                b.push_byte(filter_to_u8(snap.flt_kind))
+                let fd_b: Vec<u8> = encode_filter_data(snap.flt_data)
+                wr_blob(mut b, fd_b.view_of())
+                wr_stack(mut b, snap.sample)
+            }
+            wr_stack(mut b, snap.carried)
+            wr_stack_vec(mut b, snap.player_inv)
+        },
+        .CloseScreen { session_id } => {
+            b.push_byte(2u8); b.push_u32_le(session_id)
+        },
+        .Beams { beams } => {
+            b.push_byte(3u8)
+            let n: u64 = if beams.len() > 64u64 { 64u64 } else { beams.len() }
+            b.push_byte(n.to_u8())
+            let i: u64 = 0u64
+            while i < n {
+                let bm: BeamEvent = beams[i]
+                wr_i32(mut b, bm.dim)
+                wr_dpos(mut b, bm.src)
+                wr_dpos(mut b, bm.dst)
+                b.push_u32_le(bm.rgba)
+                b.push_u64_le(bm.item_hash)
+                b.push_byte(bm.item_count)
+                let fl: u8 = (if bm.reversed { 1u8 } else { 0u8 }) | (if bm.fade { 2u8 } else { 0u8 })
+                b.push_byte(fl)
+                b.push_u16_le(bm.duration)
+                i += 1u64
+            }
+        },
+        .Mimics { reset, entries } => {
+            b.push_byte(4u8)
+            wr_bool(mut b, reset)
+            let n: u64 = if entries.len() > 256u64 { 256u64 } else { entries.len() }
+            b.push_u16_le(n.to_u16())
+            let i: u64 = 0u64
+            while i < n {
+                wr_dpos(mut b, entries[i].pos)
+                wr_str(mut b, entries[i].state_name, MAX_STATE_NAME_BYTES)
+                wr_bool(mut b, entries[i].is_router)
+                i += 1u64
+            }
+        },
+        .Config { cfg } => {
+            b.push_byte(5u8); wr_common_config(mut b, cfg)
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and validates an `S2cPacket`.
+pub fn decode_s2c(src: [u8]) -> Option<S2cPacket> {
+    let c: ByteCur = cur_new()
+    let .Some(tag) = rd_u8(src, mut c) else { return .None }
+    match tag {
+        1u8 => {
+            let s: ScreenSnapshot = ScreenSnapshot.empty()
+            let .Some(sid) = rd_u32(src, mut c) else { return .None }
+            let .Some(scid) = rd_u16(src, mut c) else { return .None }
+            let .Some(iso) = rd_bool(src, mut c) else { return .None }
+            let .Some(loc) = rd_locator(src, mut c) else { return .None }
+            let .Some(rf) = rd_u8(src, mut c) else { return .None }
+            let .Some(rrs) = rd_u8(src, mut c) else { return .None }
+            let .Some(reco) = rd_bool(src, mut c) else { return .None }
+            let .Some(red) = rd_u8(src, mut c) else { return .None }
+            let .Some(ren) = rd_i64(src, mut c) else { return .None }
+            let .Some(rcap) = rd_i64(src, mut c) else { return .None }
+            let .Some(rxf) = rd_i64(src, mut c) else { return .None }
+            let .Some(rtr) = rd_i32(src, mut c) else { return .None }
+            let .Some(ript) = rd_i32(src, mut c) else { return .None }
+            let .Some(rfl) = rd_i32(src, mut c) else { return .None }
+            s.session_id = sid; s.screen_id = scid; s.is_open = iso; s.loc = loc
+            s.router_facing = if rf >= 2u8 && rf <= 5u8 { rf } else { DIR_NORTH }
+            s.router_rs = rs_mode_from_u8(rrs); s.router_eco = reco; s.router_energy_dir = energy_dir_from_u8(red)
+            s.router_energy = ren; s.router_energy_cap = rcap; s.router_energy_xfer = rxf
+            s.router_tick_rate = rtr; s.router_ipt = ript; s.router_fluid_rate = rfl
+            if scid == SCREEN_ROUTER {
+                let .Some(buf) = rd_stack(src, mut c, 99i32) else { return .None }
+                let .Some(mods) = rd_stack_vec(src, mut c, N_MODULE_SLOTS, 64i32) else { return .None }
+                let .Some(upgs) = rd_stack_vec(src, mut c, N_UPGRADE_SLOTS, 64i32) else { return .None }
+                s.buffer = buf; s.modules = mods; s.upgrades = upgs
+            } else if scid == SCREEN_MODULE {
+                let .Some(mk8) = rd_u8(src, mut c) else { return .None }
+                let .Some(mk) = module_from_u8(mk8) else { return .None }
+                let .Some(mdb) = rd_blob(src, mut c, NET_BUF_BYTES) else { return .None }
+                let .Some(md) = decode_module_data(mdb.view_of()) else { return .None }
+                s.mod_kind = mk; s.mod_data = md
+            } else if scid == SCREEN_SYNC_UPGRADE {
+                let .Some(st) = rd_i32(src, mut c) else { return .None }
+                s.sync_tuning = st
+            } else {
+                let .Some(fk8) = rd_u8(src, mut c) else { return .None }
+                let .Some(fk) = filter_from_u8(fk8) else { return .None }
+                let .Some(fdb) = rd_blob(src, mut c, NET_BUF_BYTES) else { return .None }
+                let .Some(fd) = decode_filter_data(fdb.view_of(), fk) else { return .None }
+                let .Some(smp) = rd_stack(src, mut c, 99i32) else { return .None }
+                s.flt_kind = fk; s.flt_data = fd; s.sample = smp
+            }
+            let .Some(car) = rd_stack(src, mut c, 99i32) else { return .None }
+            let .Some(pinv) = rd_stack_vec(src, mut c, 36u64, 99i32) else { return .None }
+            s.carried = car; s.player_inv = pinv
+            .Some(.Screen { snap: move s })
+        },
+        2u8 => {
+            let .Some(sid) = rd_u32(src, mut c) else { return .None }
+            .Some(.CloseScreen { session_id: sid })
+        },
+        3u8 => {
+            let .Some(n8) = rd_u8(src, mut c) else { return .None }
+            let n: u64 = n8.to_u64()
+            if n > 64u64 { return .None }
+            let out: Vec<BeamEvent> = Vec.with_capacity<BeamEvent>(n)
+            let i: u64 = 0u64
+            while i < n {
+                let .Some(dim) = rd_i32(src, mut c) else { return .None }
+                let .Some(sp) = rd_dpos(src, mut c) else { return .None }
+                let .Some(dp) = rd_dpos(src, mut c) else { return .None }
+                let .Some(rgba) = rd_u32(src, mut c) else { return .None }
+                let .Some(ih) = rd_u64(src, mut c) else { return .None }
+                let .Some(ic) = rd_u8(src, mut c) else { return .None }
+                let .Some(fl) = rd_u8(src, mut c) else { return .None }
+                let .Some(dur) = rd_u16(src, mut c) else { return .None }
+                out.push(BeamEvent {
+                    dim: dim, src: sp, dst: dp, rgba: rgba, item_hash: ih, item_count: ic,
+                    reversed: (fl & 1u8) != 0u8, fade: (fl & 2u8) != 0u8,
+                    duration: if dur == 0u16 { 10u16 } else { dur },
+                })
+                i += 1u64
+            }
+            .Some(.Beams { beams: move out })
+        },
+        4u8 => {
+            let .Some(rst) = rd_bool(src, mut c) else { return .None }
+            let .Some(n16) = rd_u16(src, mut c) else { return .None }
+            let n: u64 = n16.to_u64()
+            if n > 256u64 { return .None }
+            let out: Vec<MimicEntry> = Vec.with_capacity<MimicEntry>(n)
+            let i: u64 = 0u64
+            while i < n {
+                let .Some(p) = rd_dpos(src, mut c) else { return .None }
+                let .Some(sn) = rd_str(src, mut c, MAX_STATE_NAME_BYTES) else { return .None }
+                let .Some(ir) = rd_bool(src, mut c) else { return .None }
+                out.push(MimicEntry { pos: p, state_name: move sn, is_router: ir })
+                i += 1u64
+            }
+            .Some(.Mimics { reset: rst, entries: move out })
+        },
+        5u8 => {
+            let .Some(cfg) = rd_common_config(src, mut c) else { return .None }
+            .Some(.Config { cfg: move cfg })
+        },
+        _ => .None,
+    }
+}

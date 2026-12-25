@@ -1,0 +1,820 @@
+namespace modularrouters
+
+// Comprehensive unit, property, ReDoS, codec/corrupt-blob, spoofed-NetC2s,
+// `SimHost` module/upgrade/augment/filter/recipe/PortBus/session, `@budget`,
+// and 1,000-step randomized item-conservation fuzz tests for Modular Routers.
+
+priv const T_AIR: u32 = 0u32
+priv const T_STONE: u32 = 1u32
+priv const T_OAK_PLANKS: u32 = 2u32
+priv const T_GLASS: u32 = 3u32
+priv const T_BEDROCK: u32 = 4u32
+priv const T_WATER_SRC: u32 = 5u32
+priv const T_LAVA_SRC: u32 = 6u32
+priv const T_POWDER_SNOW: u32 = 7u32
+priv const T_SLAB_DRY: u32 = 8u32
+priv const T_SLAB_WET: u32 = 9u32
+priv const T_ROUTER_N: u32 = 10u32
+priv const T_ROUTER_N_ON: u32 = 11u32
+priv const T_FRAME: u32 = 12u32
+priv const T_RS_BLOCK: u32 = 13u32
+priv const T_CHEST: u32 = 14u32
+
+priv fn t_reg(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    sid: u32,
+    name: str,
+    block_id: str,
+    item_id: str,
+    is_def: bool,
+    flags: u32,
+    hardness: f32,
+) {
+    let boxes: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let empty_b: [f32; 0] = []
+    let _ = block_id
+    if (flags & marrow.BLOCK_AIR) != 0u32 {
+        marrow.sim_register_block_state(sim, sid, name, is_def, flags | marrow.BLOCK_KNOWN, hardness, empty_b)
+    } else {
+        marrow.sim_register_block_state(sim, sid, name, is_def, flags | marrow.BLOCK_KNOWN, hardness, boxes)
+    }
+    if is_def && !item_id.is_empty() {
+        marrow.sim_set_item_to_block(sim, id_hash_str(item_id), sid)
+    }
+}
+
+priv fn t_setup_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let sturdy_all: u32 = marrow.BLOCK_STURDY_DOWN | marrow.BLOCK_STURDY_UP | marrow.BLOCK_STURDY_NORTH
+        | marrow.BLOCK_STURDY_SOUTH | marrow.BLOCK_STURDY_WEST | marrow.BLOCK_STURDY_EAST
+    let solid: u32 = sturdy_all | marrow.BLOCK_FULL_CUBE | marrow.BLOCK_OCCLUDES | marrow.BLOCK_SOLID_RENDER
+    t_reg(sim, T_AIR, "minecraft:air", "minecraft:air", "", true, marrow.BLOCK_AIR | marrow.BLOCK_REPLACEABLE, 0.0f32)
+    t_reg(sim, T_STONE, "minecraft:stone", "minecraft:stone", "minecraft:stone", true, solid | marrow.BLOCK_NEEDS_TOOL, 1.5f32)
+    t_reg(sim, T_OAK_PLANKS, "minecraft:oak_planks", "minecraft:oak_planks", "minecraft:oak_planks", true, solid, 2.0f32)
+    t_reg(sim, T_GLASS, "minecraft:glass", "minecraft:glass", "minecraft:glass", true, sturdy_all | marrow.BLOCK_FULL_CUBE, 0.3f32)
+    t_reg(sim, T_BEDROCK, "minecraft:bedrock", "minecraft:bedrock", "minecraft:bedrock", true, solid, -1.0f32)
+    t_reg(sim, T_WATER_SRC, "minecraft:water[level=0]", "minecraft:water", "", true, marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_REPLACEABLE, 100.0f32)
+    t_reg(sim, T_LAVA_SRC, "minecraft:lava[level=0]", "minecraft:lava", "", true, marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_FLUID_SOURCE | marrow.BLOCK_FLUID_ANY | marrow.BLOCK_REPLACEABLE, 100.0f32)
+    t_reg(sim, T_POWDER_SNOW, "minecraft:powder_snow", "minecraft:powder_snow", "", true, 0u32, 0.25f32)
+    t_reg(sim, T_SLAB_DRY, "minecraft:oak_slab[type=bottom,waterlogged=false]", "minecraft:oak_slab", "minecraft:oak_slab", true, 0u32, 2.0f32)
+    t_reg(sim, T_SLAB_WET, "minecraft:oak_slab[type=bottom,waterlogged=true]", "minecraft:oak_slab", "minecraft:oak_slab", false, marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE | marrow.BLOCK_FLUID_ANY, 2.0f32)
+    t_reg(sim, T_ROUTER_N, "modularrouters:modular_router[active=false,can_emit=false,facing=north]", "modularrouters:modular_router", "modularrouters:modular_router", true, sturdy_all | marrow.BLOCK_FULL_CUBE, 1.5f32)
+    t_reg(sim, T_ROUTER_N_ON, "modularrouters:modular_router[active=true,can_emit=false,facing=north]", "modularrouters:modular_router", "modularrouters:modular_router", false, sturdy_all | marrow.BLOCK_FULL_CUBE, 1.5f32)
+    t_reg(sim, T_FRAME, "modularrouters:template_frame", "modularrouters:template_frame", "", true, sturdy_all | marrow.BLOCK_FULL_CUBE, 0.0f32)
+    t_reg(sim, T_RS_BLOCK, "minecraft:redstone_block", "minecraft:redstone_block", "minecraft:redstone_block", true, solid, 5.0f32)
+    t_reg(sim, T_CHEST, "minecraft:chest[facing=north,type=single,waterlogged=false]", "minecraft:chest", "minecraft:chest", true, marrow.BLOCK_ENTITY, 2.5f32)
+    marrow.sim_add_tag(sim, id_hash_str("minecraft:pickaxes"), resource.key_from_bits(id_hash_str("minecraft:diamond_pickaxe")))
+    marrow.sim_add_tag(sim, id_hash_str("minecraft:pickaxes"), resource.key_from_bits(id_hash_str("minecraft:iron_pickaxe")))
+    marrow.sim_add_tag(sim, id_hash_str("minecraft:planks"), resource.key_from_bits(id_hash_str("minecraft:oak_planks")))
+    marrow.sim_add_tag(sim, id_hash_str("minecraft:planks"), resource.key_from_bits(id_hash_str("minecraft:birch_planks")))
+    marrow.sim_add_tag(sim, mr_hash("camo_blacklist"), resource.key_from_bits(id_hash_str("minecraft:bedrock")))
+}
+
+priv fn make_mod_stack(ids: IdCache, mk: ModuleKind, md: ModuleData) -> SavedStack {
+    let s: SavedStack = SavedStack.plain(ids.modules[module_to_u8(mk).to_u64()], 1i32)
+    assert write_module_to_saved(mut s, md)
+    s
+}
+
+test "content_pack_registers_exact_counts" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let res: Result<Vec<u8>, content.ContentError> = b.finish_checked()
+    let .Ok(raw) = res else { assert false; return }
+    assert raw.len() > 1024u64
+    let ids: IdCache = IdCache.new()
+    let seen: Set<u64> = Set.new<u64>()
+    let i: u64 = 0u64
+    while i < 22u64 {
+        assert seen.insert(ids.modules[i])
+        assert ids.module_of(ids.modules[i]) == module_from_u8(i.to_u8())
+        i += 1u64
+    }
+    let u: u64 = 0u64
+    while u < 9u64 {
+        assert seen.insert(ids.upgrades[u])
+        assert ids.upgrade_of(ids.upgrades[u]) == upgrade_from_u8(u.to_u8())
+        u += 1u64
+    }
+    let a: u64 = 0u64
+    while a < 11u64 {
+        assert seen.insert(ids.augments[a])
+        assert ids.augment_of(ids.augments[a]) == augment_from_u8(a.to_u8())
+        a += 1u64
+    }
+    let f: u64 = 0u64
+    while f < 5u64 {
+        assert seen.insert(ids.filters[f])
+        assert ids.filter_of(ids.filters[f]) == filter_from_u8(f.to_u8())
+        f += 1u64
+    }
+    assert seen.insert(ids.router)
+    assert seen.insert(ids.blank_module)
+    assert seen.insert(ids.blank_upgrade)
+    assert seen.insert(ids.override_card)
+    assert seen.insert(ids.augment_core)
+    assert seen.len() == 52u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_hot_math(ids: IdCache, rx: CompiledRegex) -> bool {
+    let d: u8 = rel_dir_to_abs(.Left, DIR_NORTH)
+    let c: u8 = comparator_for_slot(32i32, 64i32)
+    let sc: i32 = calc_sync_counter(105u64, 20i32, 7i32)
+    let v: marrow.Vec3d = flinger_velocity(DIR_EAST, .Front, 2.0f32, 0.0f32, 0.0f32)
+    let wm: bool = wildcard_match("minecraft:the_*", "minecraft:the_nether")
+    let rm: bool = regex_find_compiled(rx, "diamond_ingot_42")
+    let is_m: bool = ids.module_of(ids.modules[4u64]) == .Some(.Distributor)
+    let abgr: u32 = rgba_to_abgr(0x1122_3344u32)
+    d == DIR_EAST && c == 8u8 && sc == 18i32 && v.x > 1.99f64 && wm && rm && is_m && abgr == 0x4433_2211u32
+}
+
+test "hot_paths_zero_heap_allocs_and_math" {
+    let ids: IdCache = IdCache.new()
+    let .Some(rx) = regex_compile("^(diamond|iron)_[a-z]+_\\d+$") else { assert false; return }
+    assert budget_hot_math(ids, rx)
+
+    // RelativeDirection matches upstream (LEFT = CW when facing router front, RIGHT = CCW).
+    assert rel_dir_to_abs(.Front, DIR_NORTH) == DIR_NORTH
+    assert rel_dir_to_abs(.Back, DIR_NORTH) == DIR_SOUTH
+    assert rel_dir_to_abs(.Left, DIR_NORTH) == DIR_EAST
+    assert rel_dir_to_abs(.Right, DIR_NORTH) == DIR_WEST
+    assert rel_dir_to_abs(.Up, DIR_WEST) == DIR_UP
+    assert rel_dir_to_abs(.Down, DIR_WEST) == DIR_DOWN
+
+    // Comparator boundaries.
+    assert comparator_for_slot(0i32, 64i32) == 0u8
+    assert comparator_for_slot(1i32, 64i32) == 1u8
+    assert comparator_for_slot(64i32, 64i32) == 15u8
+    assert comparator_for_slot(1i32, 1i32) == 15u8
+
+    // Sync counter alignment: after `tr - counter` ticks, `(global + delta) % tr == tuned`.
+    let tr: i32 = 20i32
+    let sc: i32 = calc_sync_counter(105u64, tr, 7i32)
+    assert ((105u64 + (tr - sc).to_u64()) % 20u64) == 7u64
+
+    // Flinger vertical & cardinal axes.
+    let vn: marrow.Vec3d = flinger_velocity(DIR_NORTH, .Front, 1.0f32, 0.0f32, 0.0f32)
+    assert vn.z < -0.99f64
+    let vu: marrow.Vec3d = flinger_velocity(DIR_NORTH, .Up, 3.0f32, 0.0f32, 0.0f32)
+    assert vu.y > 2.99f64
+
+    // Extruder redstone semantics.
+    assert !extruder_should_extend(.Always, 0i32)
+    assert extruder_should_extend(.Always, 1i32)
+    assert !extruder_should_extend(.High, 14i32)
+    assert extruder_should_extend(.High, 15i32)
+    assert extruder_should_extend(.Low, 0i32)
+    assert !extruder_should_extend(.Low, 1i32)
+    assert !extruder_should_extend(.Never, 15i32)
+}
+
+test "regex_thompson_nfa_and_redos_immunity" {
+    assert regex_find("_ingot$", "iron_ingot")
+    assert regex_find("_INGOT$", "gold_ingot")
+    assert !regex_find("_ingot$", "iron_ingot_block")
+    assert regex_find("^raw_(iron|gold|copper)$", "raw_copper")
+    assert !regex_find("^raw_(iron|gold|copper)$", "raw_tin")
+    assert regex_find("oak_[a-z]{3,6}$", "oak_planks")
+    assert !regex_find("oak_[a-z]{3,5}$", "oak_planks")
+    assert regex_find("[^0-9]+_\\d{2}", "disc_11")
+    assert regex_find("(?:red|blue)_wool", "light_blue_wool")
+    assert regex_find("a\\.b", "xa.by")
+    assert !regex_find("a\\.b", "xaxby")
+
+    // Invalid / unbounded patterns rejected cleanly.
+    assert !regex_validate("")
+    assert !regex_validate("(")
+    assert !regex_validate("[abc")
+    assert !regex_validate("[z-a]")
+    assert !regex_validate("*abc")
+    assert !regex_validate("a{5,2}")
+    assert !regex_validate("a{999}")
+    assert !regex_validate("(?=foo)")
+    assert !regex_validate("abc\\")
+
+    // Classic catastrophic-backtracking ReDoS bombs finish instantaneously in linear time!
+    let evil_text: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"
+    assert !regex_find("^(a+)+$", evil_text)
+    assert !regex_find("^([a-zA-Z]+)*$", evil_text)
+    assert !regex_find("^(a|aa)+$", evil_text)
+    assert !regex_find("^(a|a?)+$", evil_text)
+    assert regex_find("^(a+)+!$", evil_text)
+
+    // Wildcard dimension matcher.
+    assert wildcard_match("minecraft:*", "minecraft:the_end")
+    assert wildcard_match("*:the_?", "minecraft:the_x")
+    assert !wildcard_match("*:the_?", "minecraft:the_end")
+    assert !wildcard_match("a*b*c", "aaaaabbbbbd")
+}
+
+test "augment_and_upgrade_limits" {
+    assert augment_max_for(.FastPickup, .Vacuum, 6i32, 12i32) == 1i32
+    assert augment_max_for(.FastPickup, .Sender1, 8i32, 16i32) == 0i32
+    assert augment_max_for(.XpVacuum, .Vacuum, 6i32, 12i32) == 1i32
+    assert augment_max_for(.FilterRoundRobin, .Creative, 0i32, 0i32) == 0i32
+    assert augment_max_for(.FilterRoundRobin, .Sender1, 8i32, 16i32) == 1i32
+    assert augment_max_for(.Mimic, .Extruder2, 32i32, 64i32) == 1i32
+    assert augment_max_for(.Mimic, .Extruder1, 16i32, 32i32) == 0i32
+    assert augment_max_for(.PickupDelay, .Dropper, 0i32, 0i32) == 20i32
+    assert augment_max_for(.PickupDelay, .Flinger, 0i32, 0i32) == 20i32
+    assert augment_max_for(.PickupDelay, .Void, 0i32, 0i32) == 0i32
+    assert augment_max_for(.Pushing, .Extruder1, 16i32, 32i32) == 64i32
+    assert augment_max_for(.RangeUp, .Sender2, 24i32, 48i32) == 24i32
+    assert augment_max_for(.RangeDown, .Sender1, 8i32, 16i32) == 7i32
+    assert augment_max_for(.Regulator, .Detector, 0i32, 0i32) == 0i32
+    assert augment_max_for(.Regulator, .Extruder2, 32i32, 64i32) == 0i32
+    assert augment_max_for(.Stack, .Breaker, 0i32, 0i32) == 0i32
+    assert augment_max_for(.Stack, .Fluid1, 0i32, 0i32) == 0i32
+    assert augment_max_for(.Stack, .Sender1, 8i32, 16i32) == 6i32
+    assert upgrade_stack_limit(.Speed) == 9i32
+    assert upgrade_stack_limit(.Stack) == 6i32
+    assert upgrade_stack_limit(.Muffler) == 3i32
+    assert upgrade_stack_limit(.Fluid) == 35i32
+    assert upgrade_stack_limit(.Energy) == 64i32
+    assert upgrade_stack_limit(.Blast) == 1i32
+}
+
+test "codecs_roundtrip_and_corrupt_rejection" {
+    let ids: IdCache = IdCache.new()
+    // ModuleData round-trip (including negative coords & negative flinger pitch/yaw).
+    let md: ModuleData = ModuleData.default()
+    md.params.flags = ModuleFlags { white_list: true, match_damage: false, match_components: true, match_tags: true, match_all: true }
+    md.params.facing = .Left
+    md.params.termination = .Ran
+    md.params.redstone = .Pulse
+    md.params.regulator = 16i32
+    md.params.flinger_speed = 3.5f32
+    md.params.flinger_pitch = -45.0f32
+    md.params.flinger_yaw = -15.5f32
+    md.params.dist_strategy = .FurthestFirst
+    md.params.dist_dir = .ToRouter
+    md.targets.push(ModuleTarget { pos: dpos(-1i32, -100i32, -60i32, 42i32), face: DIR_UP, label: "minecraft:chest" })
+    md.filter[0u64] = SavedStack.plain(id_hash_str("minecraft:diamond"), 1i32)
+    md.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.RangeUp).to_u64()], 4i32)
+    md.owner = OwnerInfo { uuid: Uuid128 { hi: 0x1234u64, lo: 0x5678u64 }, name: "Alex" }
+    let enc: Vec<u8> = encode_module_data(md)
+    let .Some(dec) = decode_module_data(enc.view_of()) else { assert false; return }
+    assert dec.params == md.params
+    assert dec.targets.len() == 1u64 && dec.targets[0u64].pos.x == -100i32 && dec.targets[0u64].pos.y == -60i32
+    assert dec.targets[0u64].pos.dim == -1i32
+    assert dec.owner.name == "Alex"
+    assert dec.augment_count(ids, .RangeUp) == 4i32
+
+    // Every prefix truncation of ModuleData must fail closed.
+    let k: u64 = 0u64
+    while k < enc.len() {
+        assert decode_module_data(enc[0u64..k]).is_none()
+        k += 1u64
+    }
+
+    // World MRW1 round-trip + truncation + trailing byte rejection.
+    let w: MrWorld = MrWorld.new()
+    w.global_tick = 999u64
+    let r: RouterNode = RouterNode.new(dpos(0i32, -5i32, 64i32, 12i32), DIR_EAST)
+    r.redstone = .High
+    r.eco_mode = true
+    r.energy = 25_000i64
+    r.buffer = SavedStack.plain(id_hash_str("minecraft:iron_ingot"), 17i32)
+    r.modules[0u64] = make_mod_stack(ids, .Sender2, md)
+    r.upgrades[0u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Energy).to_u64()], 2i32)
+    r.ext_dist[5u64] = 3i32
+    let _ = w.routers.insert(r.pos, move r)
+    let _ = w.frames.insert(dpos(0i32, -4i32, 64i32, 12i32), TemplateFrameNode {
+        pos: dpos(0i32, -4i32, 64i32, 12i32), camo_state: "minecraft:oak_planks", extended_mimic: true,
+    })
+    let wb: Vec<u8> = encode_world(w)
+    let .Some(dw) = decode_world(wb.view_of()) else { assert false; return }
+    assert dw.global_tick == 999u64 && dw.routers.len() == 1u64 && dw.frames.len() == 1u64
+    let .Some(dr) = dw.routers.get_view(dpos(0i32, -5i32, 64i32, 12i32)) else { assert false; return }
+    assert dr.facing == DIR_EAST && dr.energy == 25_000i64 && dr.buffer.count == 17i32 && dr.ext_dist[5u64] == 3i32
+    assert decode_world(wb[0u64..wb.len() - 1u64]).is_none()
+    let wb_extra: Vec<u8> = clone_bytes(wb.view_of())
+    wb_extra.push(0u8)
+    assert decode_world(wb_extra.view_of()).is_none()
+    let wb_bad: Vec<u8> = clone_bytes(wb.view_of())
+    wb_bad[0u64] = 0xFFu8
+    assert decode_world(wb_bad.view_of()).is_none()
+
+    // Spoofed C2S packets: NaN float, bad enum, trailing byte, invalid hotbar slot.
+    let p_nan: ModuleParams = ModuleParams.default()
+    p_nan.flinger_speed = std.f32.from_bits(0x7FC0_0000u32)
+    let c_nan: Vec<u8> = encode_c2s(.ModuleSettings { session_id: 1u32, params: p_nan })
+    assert decode_c2s(c_nan.view_of()).is_none()
+    let bad_hb: [u8; 9] = [1u8, 1u8, 0u8, 0u8, 0u8, ZONE_PLAYER, 0u8, CLICK_HOTBAR, 9u8]
+    assert decode_c2s(bad_hb).is_none()
+    let bad_rs: [u8; 8] = [2u8, 1u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8]
+    assert decode_c2s(bad_rs).is_none()
+    let ok_close: Vec<u8> = encode_c2s(.CloseGui { session_id: 7u32 })
+    assert decode_c2s(ok_close.view_of()).is_some()
+    let trail: Vec<u8> = clone_bytes(ok_close.view_of())
+    trail.push(1u8)
+    assert decode_c2s(trail.view_of()).is_none()
+}
+
+test "router_compile_upgrades_security_and_drop_anti_nesting" {
+    let ids: IdCache = IdCache.new()
+    let cfg: MrConfig = MrConfig.default()
+    let r: RouterNode = RouterNode.new(dpos(0i32, 0i32, 64i32, 0i32), DIR_NORTH)
+    let owner_u: Uuid128 = Uuid128 { hi: 1u64, lo: 1u64 }
+    let friend_u: Uuid128 = Uuid128 { hi: 2u64, lo: 2u64 }
+    let stranger_u: Uuid128 = Uuid128 { hi: 3u64, lo: 3u64 }
+    r.owner = OwnerInfo { uuid: owner_u, name: "Owner" }
+    r.upgrades[0u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Speed).to_u64()], 9i32)
+    r.upgrades[1u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Stack).to_u64()], 6i32)
+    r.upgrades[2u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Energy).to_u64()], 3i32)
+    r.upgrades[3u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Muffler).to_u64()], 3i32)
+    let sec: SavedStack = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Security).to_u64()], 1i32)
+    let sud: UpgradeData = UpgradeData.default()
+    sud.owner = OwnerInfo { uuid: owner_u, name: "Owner" }
+    sud.trusted.push(OwnerInfo { uuid: friend_u, name: "Friend" })
+    assert write_upgrade_to_saved(mut sec, sud)
+    r.upgrades[4u64] = sec
+    r.active = true
+    let _ = router_compile(mut r, ids, cfg, 0u64)
+    assert r.tick_rate == 2i32
+    assert r.items_per_tick == 64i32
+    assert r.energy_cap == 150_000i64 && r.energy_xfer == 3_000i64
+    assert !r.visual_active() // 3 Mufflers hide active glow!
+    assert r.is_permitted_uuid(owner_u, false)
+    assert r.is_permitted_uuid(friend_u, false)
+    assert !r.is_permitted_uuid(stranger_u, false)
+    assert r.is_permitted_uuid(stranger_u, true) // Override Card bypass!
+
+    // Normal buffer stays inline on break; nested router spills to prevent recursion bombs.
+    r.buffer = SavedStack.plain(id_hash_str("minecraft:gold_ingot"), 12i32)
+    r.energy = 42_000i64
+    let (sd1, sp1): (SavedRouterData, SavedStack) = router_to_saved_drop(r, ids)
+    assert sd1.buffer.count == 12i32 && sp1.is_empty() && sd1.energy == 42_000i64
+    r.buffer = SavedStack.plain(ids.router, 1i32)
+    let (sd2, sp2): (SavedRouterData, SavedStack) = router_to_saved_drop(r, ids)
+    assert sd2.buffer.is_empty() && sp2.item_hash == ids.router && sp2.count == 1i32
+}
+
+test "simhost_modules_routing_filters_fluid_energy_extruder2_recipes" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_item_to_block(sim, id_hash_str("minecraft:oak_planks"), T_OAK_PLANKS)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, -1i32, true)
+    provide { marrow.SimHost(sim) } {
+        let p1_uuid: Uuid128 = match marrow.WorldRead.player_uuid(1u32) {
+            .Some((hi, lo)) => Uuid128 { hi: hi, lo: lo },
+            .None => UUID_NIL,
+        }
+        let ids: IdCache = IdCache.new()
+        let cfg: MrConfig = MrConfig.default()
+        let rc: RegistryCache = RegistryCache.new()
+        let _ = rc.item_ids.insert(id_hash_str("minecraft:iron_ingot"), "minecraft:iron_ingot")
+        let _ = rc.item_ids.insert(id_hash_str("minecraft:gold_ingot"), "minecraft:gold_ingot")
+        let _ = rc.item_ids.insert(id_hash_str("minecraft:oak_planks"), "minecraft:oak_planks")
+        let _ = rc.item_ids.insert(id_hash_str("minecraft:cobblestone"), "minecraft:cobblestone")
+        rc.items_loaded = true
+        let w: MrWorld = MrWorld.new()
+        let rng: u64 = 12345u64
+        let beams: Vec<BeamEvent> = Vec.new<BeamEvent>()
+        let mimics: Vec<MimicEntry> = Vec.new<MimicEntry>()
+
+        // 1. Sender Mk1 through glass (passable!) into sibling router at (0, 64, -3), blocked by stone.
+        let p_src: DimPos = dpos(0i32, 0i32, 64i32, 0i32)
+        let p_dst: DimPos = dpos(0i32, 0i32, 64i32, -3i32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -1i32, T_GLASS)
+        let dst: RouterNode = RouterNode.new(p_dst, DIR_SOUTH)
+        let _ = w.routers.insert(p_dst, move dst)
+        let src: RouterNode = RouterNode.new(p_src, DIR_NORTH)
+        src.buffer = SavedStack.plain(id_hash_str("minecraft:iron_ingot"), 10i32)
+        let s1_md: ModuleData = ModuleData.default()
+        s1_md.params.facing = .Front
+        s1_md.params.flags.white_list = true
+        // Regex filter matching `_ingot$`.
+        let rf: SavedStack = SavedStack.plain(ids.filters[filter_to_u8(.Regex).to_u64()], 1i32)
+        let rfd: SmartFilterData = SmartFilterData.default(.Regex)
+        rfd.strings.push("_ingot$")
+        assert write_filter_to_saved(mut rf, rfd)
+        s1_md.filter[0u64] = rf
+        src.modules[0u64] = make_mod_stack(ids, .Sender1, s1_md)
+        src.upgrades[0u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Stack).to_u64()], 2i32) // 4/op
+        let _ = router_compile(mut src, ids, cfg, 0u64)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 6i32 && beams.len() == 1u64
+        if w.routers.get_view(p_dst) is .Some(dv) { assert dv.buffer.count == 4i32 } else { assert false }
+
+        // Block line of sight with stone -> Sender Mk1 stops!
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, -2i32, T_STONE)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 6i32
+
+        // 2. Distributor round-robin across 2 sibling routers (bypasses stone!).
+        let p_d2: DimPos = dpos(0i32, 4i32, 64i32, 0i32)
+        let _ = w.routers.insert(p_d2, RouterNode.new(p_d2, DIR_WEST))
+        let dm: ModuleData = ModuleData.default()
+        dm.params.dist_strategy = .RoundRobin
+        dm.targets.push(ModuleTarget { pos: p_dst, face: DIR_SOUTH, label: "r1" })
+        dm.targets.push(ModuleTarget { pos: p_d2, face: DIR_WEST, label: "r2" })
+        src.modules[0u64] = make_mod_stack(ids, .Distributor, dm)
+        src.upgrades[0u64] = SavedStack.empty() // 1/op
+        let _ = router_compile(mut src, ids, cfg, 0u64)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 4i32
+        if w.routers.get_view(p_dst) is .Some(dv) { assert dv.buffer.count == 5i32 } else { assert false }
+        if w.routers.get_view(p_d2) is .Some(dv2) { assert dv2.buffer.count == 1i32 } else { assert false }
+
+        // 3. Void with Regulator Augment (keep 2).
+        let vm: ModuleData = ModuleData.default()
+        vm.params.regulator = 2i32
+        vm.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.Regulator).to_u64()], 1i32)
+        vm.augments[1u64] = SavedStack.plain(ids.augments[augment_to_u8(.Stack).to_u64()], 3i32) // 8/op
+        src.modules[0u64] = make_mod_stack(ids, .Void, vm)
+        let _ = router_compile(mut src, ids, cfg, 0u64)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 2i32
+
+        // 4. Detector strong signal on Front (NORTH) + Termination.Ran skips slot 1.
+        let det: ModuleData = ModuleData.default()
+        det.params.facing = .Front
+        det.params.det_level = 11u8
+        det.params.det_strong = true
+        det.params.termination = .Ran
+        src.modules[0u64] = make_mod_stack(ids, .Detector, det)
+        src.modules[1u64] = make_mod_stack(ids, .Void, ModuleData.default())
+        let _ = router_compile(mut src, ids, cfg, 0u64)
+        assert src.can_emit
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.rs_weak[DIR_NORTH.to_u64()] == 11u8 && src.rs_strong[DIR_NORTH.to_u64()] == 11u8
+        assert src.buffer.count == 2i32 // Void skipped because Detector terminated!
+
+        // 5. Fluid Mk1 pickup water source & waterlogged slab -> pour back.
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 0i32, T_SLAB_WET)
+        src.modules[0u64] = SavedStack.empty()
+        src.modules[1u64] = SavedStack.empty()
+        let fm: ModuleData = ModuleData.default()
+        fm.params.facing = .Up
+        fm.params.fluid_dir = .ToRouter
+        src.modules[0u64] = make_mod_stack(ids, .Fluid1, fm)
+        src.buffer = SavedStack.plain(ids.bucket, 1i32)
+        let _ = router_compile(mut src, ids, cfg, 0u64)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.item_hash == ids.water_bucket
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_SLAB_DRY
+        fm.params.fluid_dir = .FromRouter
+        src.modules[0u64] = make_mod_stack(ids, .Fluid1, fm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.item_hash == ids.bucket
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_SLAB_WET
+
+        // 6. Energy Distributor push & pull between sibling routers.
+        if w.routers.remove(p_d2) is .Some(d2) {
+            d2.upgrades[0u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Energy).to_u64()], 1i32)
+            let _ = router_compile(mut d2, ids, cfg, 0u64)
+            let _ = w.routers.insert(p_d2, move d2)
+        }
+        src.upgrades[0u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Energy).to_u64()], 1i32)
+        let edm: ModuleData = ModuleData.default()
+        edm.targets.push(ModuleTarget { pos: p_d2, face: DIR_WEST, label: "r2" })
+        src.modules[0u64] = make_mod_stack(ids, .EnergyDistributor, edm)
+        let _ = router_compile(mut src, ids, cfg, 0u64)
+        src.energy = 5_000i64
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.energy == 4_000i64 // capped by 1,000 FE/t
+        if w.routers.get_view(p_d2) is .Some(d2v) { assert d2v.energy == 1_000i64 } else { assert false }
+
+        // 7. Player Module strictly owner-only (wrong UUID refused, right UUID pushes, Ender fails closed).
+        let pm: ModuleData = ModuleData.default()
+        pm.params.player_dir = .FromRouter
+        pm.params.player_section = .Main
+        pm.owner = OwnerInfo { uuid: Uuid128 { hi: 99u64, lo: 99u64 }, name: "Other" }
+        src.buffer = SavedStack.plain(id_hash_str("minecraft:gold_ingot"), 3i32)
+        src.modules[0u64] = make_mod_stack(ids, .Player, pm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 3i32
+        pm.owner = OwnerInfo { uuid: p1_uuid, name: "P1" }
+        pm.params.player_section = .Ender
+        src.modules[0u64] = make_mod_stack(ids, .Player, pm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 3i32 // Ender fails closed pending GAP-MR-02
+        pm.params.player_section = .Main
+        src.modules[0u64] = make_mod_stack(ids, .Player, pm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 2i32
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 1i64
+
+        // 8. Extruder Mk2 extend (with Redstone Augment LOW) & retract (zero dupe).
+        let ex2: ModuleData = ModuleData.default()
+        ex2.params.facing = .Right // WEST (-X)
+        ex2.params.redstone = .Low
+        ex2.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.Redstone).to_u64()], 1i32)
+        ex2.template[0u64] = SavedStack.plain(id_hash_str("minecraft:oak_planks"), 2i32)
+        src.modules[0u64] = make_mod_stack(ids, .Extruder2, ex2)
+        mimics.clear()
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.ext_dist[DIR_WEST.to_u64()] == 1i32
+        assert w.frames.contains(dpos(0i32, -1i32, 64i32, 0i32))
+        assert mimics.len() == 1u64 && mimics[0u64].state_name == "minecraft:oak_planks"
+        ex2.params.redstone = .Always // unpowered -> retract!
+        src.modules[0u64] = make_mod_stack(ids, .Extruder2, ex2)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.ext_dist[DIR_WEST.to_u64()] == 0i32
+        assert !w.frames.contains(dpos(0i32, -1i32, 64i32, 0i32))
+
+        // 9. Camo blacklist & recursion rejection.
+        assert is_state_ok_for_camo(ids, T_OAK_PLANKS)
+        assert !is_state_ok_for_camo(ids, T_BEDROCK) // in camo_blacklist tag
+        assert !is_state_ok_for_camo(ids, T_ROUTER_N)
+        assert !is_state_ok_for_camo(ids, T_FRAME)
+        assert !is_state_ok_for_camo(ids, T_CHEST)
+        assert !is_state_ok_for_camo(ids, T_WATER_SRC)
+
+        // 10. Custom crafting: breaker_module (pickaxe stored) -> extruder_module_1 (inherits) -> reset_module (keeps pick + refunds augments).
+        let dp_h: u64 = id_hash_str("minecraft:diamond_pickaxe")
+        let g1: [marrow.StackHandle; 2] = [make_stack_handle(ids.blank_module, 1i64, 0u32), make_stack_handle(dp_h, 1i64, 0u32)]
+        let brk: SavedStack = eval_custom_recipe(ids, ids.rec_breaker, g1) ?? SavedStack.empty()
+        assert !brk.is_empty()
+        let brk_md: ModuleData = read_module_from_mcp1(brk.mcp1.view_of())
+        assert brk_md.pickaxe.item_hash == dp_h
+        let brk_live: marrow.StackHandle = saved_to_live(mut brk)
+        let g2: [marrow.StackHandle; 3] = [
+            make_stack_handle(ids.blank_module, 1i64, 0u32),
+            make_stack_handle(ids.modules[module_to_u8(.Placer).to_u64()], 1i64, 0u32),
+            brk_live,
+        ]
+        let ex1: SavedStack = eval_custom_recipe(ids, ids.rec_extruder1, g2) ?? SavedStack.empty()
+        assert !ex1.is_empty()
+        let ex1_md: ModuleData = read_module_from_mcp1(ex1.mcp1.view_of())
+        assert ex1_md.pickaxe.item_hash == dp_h
+        // Add an augment and reset it.
+        ex1_md.params.facing = .Up
+        ex1_md.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.Pushing).to_u64()], 3i32)
+        assert write_module_to_saved(mut ex1, ex1_md)
+        let ex1_live: marrow.StackHandle = saved_to_live(mut ex1)
+        let g3: [marrow.StackHandle; 1] = [ex1_live]
+        let rst: SavedStack = eval_custom_recipe(ids, ids.rec_reset, g3) ?? SavedStack.empty()
+        assert !rst.is_empty()
+        let rst_md: ModuleData = read_module_from_mcp1(rst.mcp1.view_of())
+        assert rst_md.params.facing == .None && rst_md.pickaxe.item_hash == dp_h && all_stacks_empty(rst_md.augments)
+        let ref_b: Vec<u8> = mcp1_get_key(rst.mcp1.view_of(), COMP_KEY_RESET_REFUND) ?? Vec.new<u8>()
+        let ref_augs: Vec<SavedStack> = decode_reset_refund(ref_b.view_of()) ?? Vec.new<SavedStack>()
+        assert ref_augs.len() == N_AUGMENT_SLOTS && ref_augs[0u64].count == 3i32
+    }
+    marrow.sim_close(move sim)
+}
+
+test "conservation_fuzz_1000_steps" {
+    let ids: IdCache = IdCache.new()
+    let item_a: u64 = id_hash_str("minecraft:iron_ingot")
+    let item_b: u64 = id_hash_str("minecraft:diamond")
+    let item_m: u64 = ids.modules[module_to_u8(.Sender1).to_u64()]
+    let item_u: u64 = ids.upgrades[upgrade_to_u8(.Speed).to_u64()]
+
+    let slots: Vec<SavedStack> = empty_stacks(10u64)
+    let caps: [i32; 10] = [64i32, 64i32, 64i32, 64i32, 16i32, 1i32, 1i32, 9i32, 64i32, 64i32]
+    slots[0u64] = SavedStack.plain(item_a, 45i32)
+    slots[1u64] = SavedStack.plain(item_a, 30i32)
+    slots[2u64] = SavedStack.plain(item_b, 19i32)
+    slots[3u64] = SavedStack.plain(item_m, 5i32)
+    slots[4u64] = SavedStack.plain(item_u, 14i32)
+    let carried: SavedStack = SavedStack.empty()
+    let ghost: SavedStack = SavedStack.empty()
+    let seed: u64 = 0xCAFE_BABE_1234_5678u64
+
+    let step: u64 = 0u64
+    while step < 1000u64 {
+        let rv: u64 = rng_next_u64(mut seed)
+        let idx: u64 = rv % 10u64
+        let act: u8 = if ((rv >> 8u64) & 1u64) == 0u64 { CLICK_LEFT } else { CLICK_RIGHT }
+        let allow: bool = if idx == 5u64 || idx == 6u64 {
+            carried.is_empty() || carried.item_hash == item_m
+        } else if idx == 7u64 {
+            carried.is_empty() || carried.item_hash == item_u
+        } else {
+            true
+        }
+        let _ = apply_real_slot_click(mut slots[idx], mut carried, act, caps[idx], 64i32, allow)
+        // Also hammer a ghost slot to prove it never mutates carried.
+        if (step % 7u64) == 0u64 {
+            let _ = apply_ghost_slot_click(mut ghost, carried, act, (step % 2u64) == 0u64, 64i32)
+        }
+        // Assert exact conservation and slot-cap invariants on every single step!
+        let ca: i32 = 0i32; let cb: i32 = 0i32; let cm: i32 = 0i32; let cu: i32 = 0i32
+        let i: u64 = 0u64
+        while i < 10u64 {
+            if !slots[i].is_empty() {
+                assert slots[i].count > 0i32 && slots[i].count <= caps[i]
+                if slots[i].item_hash == item_a { ca += slots[i].count }
+                else if slots[i].item_hash == item_b { cb += slots[i].count }
+                else if slots[i].item_hash == item_m { cm += slots[i].count }
+                else if slots[i].item_hash == item_u { cu += slots[i].count }
+            }
+            i += 1u64
+        }
+        if !carried.is_empty() {
+            assert carried.count > 0i32
+            if carried.item_hash == item_a { ca += carried.count }
+            else if carried.item_hash == item_b { cb += carried.count }
+            else if carried.item_hash == item_m { cm += carried.count }
+            else if carried.item_hash == item_u { cu += carried.count }
+        }
+        assert ca == 75i32 && cb == 19i32 && cm == 5i32 && cu == 14i32
+        step += 1u64
+    }
+}
+
+test "simhost_filters_crossdim_energy_and_nether_fluid" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_set_dimension_name(sim, 0i32, "minecraft:overworld")
+    let _ = marrow.sim_set_dimension_name(sim, -1i32, "minecraft:the_nether")
+    let _ = marrow.sim_set_dimension_name(sim, 1i32, "minecraft:the_end")
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, -1i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 1i32, 0i32, 0i32, true)
+    provide { marrow.SimHost(sim) } {
+        let ids: IdCache = IdCache.new()
+        let cfg: MrConfig = MrConfig.default()
+        cfg.dim_blacklist.push("minecraft:the_end")
+        let rc: RegistryCache = RegistryCache.new()
+        let iron: u64 = id_hash_str("minecraft:iron_ingot")
+        let oak: u64 = id_hash_str("minecraft:oak_planks")
+        let birch: u64 = id_hash_str("minecraft:birch_planks")
+        let _ = rc.item_ids.insert(iron, "minecraft:iron_ingot")
+        let _ = rc.item_ids.insert(oak, "minecraft:oak_planks")
+        let _ = rc.item_ids.insert(birch, "minecraft:birch_planks")
+        rc.items_loaded = true
+
+        // Mod filter, Tag filter, Bulk filter, Inspection filter (fluid % & energy %), and FilterRoundRobin.
+        let md: ModuleData = ModuleData.default()
+        md.params.flags.white_list = true
+        let mf: SavedStack = SavedStack.plain(ids.filters[filter_to_u8(.Mod).to_u64()], 1i32)
+        let mfd: SmartFilterData = SmartFilterData.default(.Mod)
+        mfd.strings.push("modularrouters")
+        assert write_filter_to_saved(mut mf, mfd)
+        md.filter[0u64] = mf
+        assert filter_test_item(mut rc, ids, .Sender1, md, SavedStack.plain(ids.blank_module, 1i32))
+        assert !filter_test_item(mut rc, ids, .Sender1, md, SavedStack.plain(iron, 1i32))
+
+        let tf: SavedStack = SavedStack.plain(ids.filters[filter_to_u8(.Tag).to_u64()], 1i32)
+        let tfd: SmartFilterData = SmartFilterData.default(.Tag)
+        tfd.strings.push("minecraft:planks")
+        assert write_filter_to_saved(mut tf, tfd)
+        md.filter[0u64] = tf
+        assert filter_test_item(mut rc, ids, .Sender1, md, SavedStack.plain(oak, 1i32))
+        assert filter_test_item(mut rc, ids, .Sender1, md, SavedStack.plain(birch, 1i32))
+        assert !filter_test_item(mut rc, ids, .Sender1, md, SavedStack.plain(iron, 1i32))
+
+        let inf: SavedStack = SavedStack.plain(ids.filters[filter_to_u8(.Inspection).to_u64()], 1i32)
+        let ifd: SmartFilterData = SmartFilterData.default(.Inspection)
+        ifd.rules.push(InspectRule { subject: .Fluid, op: .Eq, target: 100i32 })
+        assert write_filter_to_saved(mut inf, ifd)
+        md.filter[0u64] = inf
+        assert filter_test_item(mut rc, ids, .Sender1, md, SavedStack.plain(ids.water_bucket, 1i32))
+        assert !filter_test_item(mut rc, ids, .Sender1, md, SavedStack.plain(ids.bucket, 1i32))
+        assert !filter_test_item(mut rc, ids, .Sender1, md, SavedStack.plain(iron, 1i32))
+
+        // FilterRoundRobin cycles between iron and oak.
+        let rrmd: ModuleData = ModuleData.default()
+        rrmd.params.flags.white_list = true
+        rrmd.filter[0u64] = SavedStack.plain(iron, 1i32)
+        rrmd.filter[2u64] = SavedStack.plain(oak, 1i32)
+        rrmd.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.FilterRoundRobin).to_u64()], 1i32)
+        assert filter_test_item(mut rc, ids, .Sender1, rrmd, SavedStack.plain(iron, 1i32))
+        assert !filter_test_item(mut rc, ids, .Sender1, rrmd, SavedStack.plain(oak, 1i32))
+        assert filter_cycle_rr(ids, mut rrmd)
+        assert !filter_test_item(mut rc, ids, .Sender1, rrmd, SavedStack.plain(iron, 1i32))
+        assert filter_test_item(mut rc, ids, .Sender1, rrmd, SavedStack.plain(oak, 1i32))
+
+        // Sender Mk3 cross-dim to Nether works (fading purple beam); to blacklisted End is blocked!
+        let w: MrWorld = MrWorld.new()
+        let p_nether: DimPos = dpos(-1i32, 2i32, 64i32, 2i32)
+        let p_end: DimPos = dpos(1i32, 2i32, 64i32, 2i32)
+        let _ = w.routers.insert(p_nether, RouterNode.new(p_nether, DIR_NORTH))
+        let _ = w.routers.insert(p_end, RouterNode.new(p_end, DIR_NORTH))
+        let src: RouterNode = RouterNode.new(dpos(0i32, 0i32, 64i32, 0i32), DIR_NORTH)
+        src.buffer = SavedStack.plain(iron, 2i32)
+        let s3: ModuleData = ModuleData.default()
+        s3.targets.push(ModuleTarget { pos: p_end, face: DIR_NORTH, label: "end" })
+        src.modules[0u64] = make_mod_stack(ids, .Sender3, s3)
+        let rng: u64 = 7u64
+        let beams: Vec<BeamEvent> = Vec.new<BeamEvent>()
+        let mimics: Vec<MimicEntry> = Vec.new<MimicEntry>()
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 2i32 // blocked by dimensionBlacklist!
+        s3.targets.clear()
+        s3.targets.push(ModuleTarget { pos: p_nether, face: DIR_NORTH, label: "nether" })
+        src.modules[0u64] = make_mod_stack(ids, .Sender3, s3)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.count == 1i32 && beams.len() == 1u64 && beams[0u64].fade
+
+        // Creative module generates configured items; Dropper/Flinger drops; Breaker fails closed.
+        let cm: ModuleData = ModuleData.default()
+        cm.filter[0u64] = SavedStack.plain(oak, 1i32)
+        src.buffer = SavedStack.empty()
+        src.modules[0u64] = make_mod_stack(ids, .Creative, cm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.item_hash == oak && src.buffer.count == 1i32
+
+        let flm: ModuleData = ModuleData.default()
+        flm.params.facing = .Up
+        flm.params.flinger_speed = 2.0f32
+        src.modules[0u64] = make_mod_stack(ids, .Flinger, flm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.is_empty()
+
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 0i32, T_STONE)
+        let bm: ModuleData = ModuleData.default()
+        bm.params.facing = .Up
+        src.modules[0u64] = make_mod_stack(ids, .Breaker, bm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == T_STONE // fails closed, never voids!
+
+        // Fluid Mk1 pouring water in the Nether evaporates (empties bucket, leaves air).
+        let nr: RouterNode = RouterNode.new(dpos(-1i32, 5i32, 64i32, 5i32), DIR_NORTH)
+        nr.buffer = SavedStack.plain(ids.water_bucket, 1i32)
+        let nfm: ModuleData = ModuleData.default()
+        nfm.params.facing = .Up
+        nfm.params.fluid_dir = .FromRouter
+        nr.modules[0u64] = make_mod_stack(ids, .Fluid1, nfm)
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut nr, false, mut beams, mut mimics)
+        assert nr.buffer.item_hash == ids.bucket
+        assert marrow.WorldRead.get_block(-1i32, 5i32, 65i32, 5i32) == T_AIR
+
+        // Buffer item energy charging/draining via canonical marrow:energy.
+        let er: RouterNode = RouterNode.new(dpos(0i32, 8i32, 64i32, 0i32), DIR_NORTH)
+        er.upgrades[0u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Energy).to_u64()], 1i32)
+        let _ = router_compile(mut er, ids, cfg, 0u64)
+        er.energy = 2_500i64
+        let cell: SavedStack = SavedStack.plain(iron, 1i32)
+        assert set_item_energy(mut cell, 100i64)
+        let cap_b: Vec<u8> = component.encode_energy_i64(5_000i64)
+        cell.mcp1 = mcp1_set_key(cell.mcp1.view_of(), "marrow:energy_cap", .Some(cap_b.view_of())) ?? Vec.new<u8>()
+        er.buffer = cell
+        er.energy_dir = .FromRouter
+        assert router_maybe_charge_buffer(mut er, false)
+        assert er.energy == 1_500i64
+        assert inspect_item_energy(er.buffer) == .Some((1_100i64, 5_000i64))
+    }
+    marrow.sim_close(move sim)
+}
+
+test "simhost_session_anti_exploit_and_refund" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 50.0f64, y: 64.0f64, z: 50.0f64 })
+    marrow.sim_set_player_perm_level(sim, 1u32, 0u8)
+    marrow.sim_set_player_selected_slot(sim, 1u64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        let ids: IdCache = IdCache.new()
+        let srv: ServerState = ServerState.new()
+        let rc: RegistryCache = RegistryCache.new()
+        let iron: u64 = id_hash_str("minecraft:iron_ingot")
+        let s1_h: u64 = ids.modules[module_to_u8(.Sender1).to_u64()]
+        let aug_h: u64 = ids.augments[augment_to_u8(.RangeUp).to_u64()]
+
+        // 1. Non-op cannot save common config.
+        let evil_cfg: MrConfig = MrConfig.default()
+        evil_cfg.base_tick_rate = 1i32
+        handle_c2s(mut srv, mut rc, ids, 1u32, .SaveCommonConfig { cfg: evil_cfg })
+        assert srv.cfg.base_tick_rate == 20i32
+
+        // 2. Stacked held module (count = 2) is locked AND refuses augment insertion (no dupe!).
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, make_stack_handle(s1_h, 2i64, 0u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, make_stack_handle(aug_h, 4i64, 0u32))
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, make_stack_handle(iron, 10i64, 0u32))
+        let hloc: MFLocator = MFLocator { kind: .HeldModule, pos: dpos(0i32, 0i32, 64i32, 0i32), hand_slot: 0u16, router_slot: 0u8, filter_slot: 0u8 }
+        assert open_player_session(mut srv, ids, 1u32, hloc)
+        let sid: u32 = match srv.sessions.get_view(1u32) { .Some(s) => s.id, .None => 0u32 }
+        // Try to pick up locked slot 0 -> ignored!
+        handle_c2s(mut srv, mut rc, ids, 1u32, .SlotClick { session_id: sid, zone: ZONE_PLAYER, slot: 0u8, action: CLICK_LEFT, aux: 0u8 })
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 2i64
+        // Try to hotbar-swap slot 2 with locked slot 0 -> ignored!
+        handle_c2s(mut srv, mut rc, ids, 1u32, .SlotClick { session_id: sid, zone: ZONE_PLAYER, slot: 2u8, action: CLICK_HOTBAR, aux: 0u8 })
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).key.bits == s1_h
+        // Try to shift-click augment into stacked module -> ignored!
+        handle_c2s(mut srv, mut rc, ids, 1u32, .SlotClick { session_id: sid, zone: ZONE_PLAYER, slot: 1u8, action: CLICK_SHIFT, aux: 0u8 })
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 4i64
+        // Pick up iron onto cursor, then close GUI -> exact refund!
+        handle_c2s(mut srv, mut rc, ids, 1u32, .SlotClick { session_id: sid, zone: ZONE_PLAYER, slot: 2u8, action: CLICK_LEFT, aux: 0u8 })
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 2u16))
+        // Wrong session_id is ignored.
+        handle_c2s(mut srv, mut rc, ids, 1u32, .CloseGui { session_id: sid + 99u32 })
+        assert srv.sessions.contains(1u32)
+        // Right session_id closes and refunds all 10 iron.
+        handle_c2s(mut srv, mut rc, ids, 1u32, .CloseGui { session_id: sid })
+        assert !srv.sessions.contains(1u32)
+        assert marrow.WorldRead.player_slot_get(1u32, 2u16).amount == 10i64
+
+        // 3. Out-of-reach player 2 cannot open router at (0, 64, 0).
+        let rp: DimPos = dpos(0i32, 0i32, 64i32, 0i32)
+        let _ = srv.world.routers.insert(rp, RouterNode.new(rp, DIR_NORTH))
+        assert !open_player_session(mut srv, ids, 2u32, MFLocator { kind: .Router, pos: rp, hand_slot: 0u16, router_slot: 0u8, filter_slot: 0u8 })
+
+        // 4. RateBucket enforces RATE_MAX_PER_SEC per 20-tick window.
+        let rb: RateBucket = RateBucket { window_tick: 0u64, count: 0u32 }
+        let k: u32 = 0u32
+        while k < RATE_MAX_PER_SEC { assert rate_allow(mut rb, 5u64); k += 1u32 }
+        assert !rate_allow(mut rb, 5u64)
+        assert rate_allow(mut rb, 25u64)
+    }
+    marrow.sim_close(move sim)
+}

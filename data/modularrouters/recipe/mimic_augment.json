@@ -1,0 +1,12 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:augment_core",
+    "#c:obsidians",
+    "#c:dusts/redstone",
+    "#c:dusts/glowstone"
+  ],
+  "result": {
+    "id": "modularrouters:mimic_augment"
+  }
+}

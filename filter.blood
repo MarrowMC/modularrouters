@@ -1,0 +1,532 @@
+namespace modularrouters
+
+// Item registry ID cache (`Data.registry_ids("minecraft:item")`) and full
+// upstream-faithful `Filter` evaluation: `SimpleItemMatcher`, `FluidMatcher`,
+// `BulkItemFilter`, `ModFilter`, `RegexFilter` (Thompson NFA), `TagFilter`,
+// `InspectionFilter`, whitelist/blacklist, `matchAll`, and `FilterRoundRobin`.
+
+/// Lazy cache mapping `xxh64("ns:path", 0)` -> `"ns:path"` for items and fluids,
+/// plus cached `entry_tags` lookups (invalidated on `Data.data_revision()` change).
+pub struct RegistryCache {
+    /// Whether `minecraft:item` has been loaded.
+    pub items_loaded: bool
+    /// Whether `minecraft:fluid` has been loaded.
+    pub fluids_loaded: bool
+    /// `item_hash -> "ns:path"`.
+    pub item_ids: Map<u64, str>
+    /// Set of registered `fluid_hash` values.
+    pub fluid_ids: Set<u64>
+    /// Last observed `Data.data_revision()`.
+    pub data_rev: u64
+    /// Cached item tag lists (`item_hash -> Vec<u64>` of tag hashes).
+    pub item_tag_hashes: Map<u64, Vec<u64>>
+    /// Cached fluid tag lists (`fluid_hash -> Vec<u64>` of tag hashes).
+    pub fluid_tag_hashes: Map<u64, Vec<u64>>
+    /// Cached `block_state_id` lookups for router/template_frame/camo states.
+    pub state_ids: Map<str, u32>
+}
+
+/// Creates an empty `RegistryCache`.
+pub fn RegistryCache.new() -> RegistryCache {
+    RegistryCache {
+        items_loaded: false,
+        fluids_loaded: false,
+        item_ids: Map.new<u64, str>(),
+        fluid_ids: Set.new<u64>(),
+        data_rev: 0u64,
+        item_tag_hashes: Map.new<u64, Vec<u64>>(),
+        fluid_tag_hashes: Map.new<u64, Vec<u64>>(),
+        state_ids: Map.new<str, u32>(),
+    }
+}
+
+/// Clears all cached entries (called on world load / shutdown).
+pub fn RegistryCache.clear(mut rc: RegistryCache) {
+    rc.items_loaded = false
+    rc.fluids_loaded = false
+    rc.item_ids = Map.new<u64, str>()
+    rc.fluid_ids = Set.new<u64>()
+    rc.data_rev = 0u64
+    rc.item_tag_hashes = Map.new<u64, Vec<u64>>()
+    rc.fluid_tag_hashes = Map.new<u64, Vec<u64>>()
+    rc.state_ids = Map.new<str, u32>()
+}
+
+/// Ensures `item_ids` is populated from `Data.registry_ids("minecraft:item")`.
+pub fn RegistryCache.ensure_items(mut rc: RegistryCache) needs { marrow.Data } {
+    if rc.items_loaded { return }
+    let rh: u64 = id_hash_str("minecraft:item")
+    let probe: [u8; 1] = [0u8; 1]
+    let need: i64 = marrow.Data.registry_ids(rh, mut probe)
+    if need <= 0i64 || need > 8_388_608i64 { return }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Data.registry_ids(rh, mut buf.view_of_mut())
+    if got <= 0i64 { return }
+    let n: u64 = if got.to_u64() < buf.len() { got.to_u64() } else { buf.len() }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || buf[i] == '\n' {
+            if i > start {
+                let end: u64 = if buf[i - 1u64] == '\r' { i - 1u64 } else { i }
+                if end > start {
+                    let s_res: str = try { std.text.from_utf8_slice(buf[start..end])? } catch { std.Malformed { .. } => "" }
+                    if !s_res.is_empty() {
+                        let h: u64 = id_hash_str(s_res)
+                        let _ = rc.item_ids.insert(h, move s_res)
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    rc.items_loaded = !rc.item_ids.is_empty()
+}
+
+/// Ensures `fluid_ids` is populated from `Data.registry_ids("minecraft:fluid")`.
+pub fn RegistryCache.ensure_fluids(mut rc: RegistryCache) needs { marrow.Data } {
+    if rc.fluids_loaded { return }
+    let rh: u64 = id_hash_str("minecraft:fluid")
+    let probe: [u8; 1] = [0u8; 1]
+    let need: i64 = marrow.Data.registry_ids(rh, mut probe)
+    if need <= 0i64 || need > 1_048_576i64 { return }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Data.registry_ids(rh, mut buf.view_of_mut())
+    if got <= 0i64 { return }
+    let n: u64 = if got.to_u64() < buf.len() { got.to_u64() } else { buf.len() }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || buf[i] == '\n' {
+            if i > start {
+                let end: u64 = if buf[i - 1u64] == '\r' { i - 1u64 } else { i }
+                if end > start {
+                    let s_res: str = try { std.text.from_utf8_slice(buf[start..end])? } catch { std.Malformed { .. } => "" }
+                    if !s_res.is_empty() {
+                        let _ = rc.fluid_ids.insert(id_hash_str(s_res))
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    rc.fluids_loaded = !rc.fluid_ids.is_empty()
+}
+
+/// Looks up `"ns:path"` for `item_hash` (empty string if unknown).
+pub fn RegistryCache.item_id(mut rc: RegistryCache, ids: IdCache, item_hash: u64) -> str needs { marrow.Data } {
+    if item_hash == 0u64 { return "" }
+    if rc.item_ids.get_view(item_hash) is .Some(v) { return v.to_owned() }
+    let known: str = known_mr_item_id(ids, item_hash)
+    if !known.is_empty() { return known }
+    rc.ensure_items()
+    if rc.item_ids.get_view(item_hash) is .Some(v) { return v.to_owned() }
+    ""
+}
+
+/// Returns `"modularrouters:<path>"` for any of this mod's 52 items (empty otherwise).
+pub fn known_mr_item_id(ids: IdCache, h: u64) -> str {
+    if h == ids.router { return "modularrouters:modular_router" }
+    if h == ids.blank_module { return "modularrouters:blank_module" }
+    if h == ids.blank_upgrade { return "modularrouters:blank_upgrade" }
+    if h == ids.override_card { return "modularrouters:override_card" }
+    if h == ids.augment_core { return "modularrouters:augment_core" }
+    if ids.module_of(h) is .Some(k) { return "modularrouters:${module_path(k)}" }
+    if ids.upgrade_of(h) is .Some(k) { return "modularrouters:${upgrade_path(k)}" }
+    if ids.augment_of(h) is .Some(k) { return "modularrouters:${augment_path(k)}" }
+    if ids.filter_of(h) is .Some(k) { return "modularrouters:${filter_path(k)}" }
+    ""
+}
+
+/// Returns `true` when `xt` is registered in the current game (always `true` for `BottleOEnchanting`).
+pub fn RegistryCache.xp_type_available(mut rc: RegistryCache, xt: XpType) -> bool needs { marrow.Data } {
+    if xt == .BottleOEnchanting { return true }
+    let h: u64 = id_hash_str(xp_type_id(xt))
+    if xp_type_is_solid(xt) {
+        rc.ensure_items()
+        rc.item_ids.contains(h)
+    } else {
+        rc.ensure_fluids()
+        rc.fluid_ids.contains(h)
+    }
+}
+
+/// Queries all tag names (`"ns:path"`) containing `entry_hash` for `kind` (`TAG_KIND_*`).
+pub fn query_entry_tag_names(kind: u8, entry_hash: u64) -> Vec<str> needs { marrow.Data } {
+    let out: Vec<str> = Vec.new<str>()
+    if entry_hash == 0u64 { return out }
+    let probe: [u8; 1] = [0u8; 1]
+    let need: i64 = marrow.Data.entry_tags(kind, entry_hash, mut probe)
+    if need <= 0i64 || need > 262_144i64 { return out }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Data.entry_tags(kind, entry_hash, mut buf.view_of_mut())
+    if got <= 0i64 { return out }
+    let n: u64 = if got.to_u64() < buf.len() { got.to_u64() } else { buf.len() }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n && out.len() < 256u64 {
+        if i == n || buf[i] == '\n' {
+            if i > start {
+                let end: u64 = if buf[i - 1u64] == '\r' { i - 1u64 } else { i }
+                if end > start {
+                    let s: str = try { std.text.from_utf8_slice(buf[start..end])? } catch { std.Malformed { .. } => "" }
+                    if !s.is_empty() { out.push(move s) }
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn rc_sync_rev(mut rc: RegistryCache) needs { marrow.Data } {
+    let rev: u64 = marrow.Data.data_revision()
+    if rev != rc.data_rev {
+        rc.data_rev = rev
+        rc.item_tag_hashes = Map.new<u64, Vec<u64>>()
+        rc.fluid_tag_hashes = Map.new<u64, Vec<u64>>()
+    }
+}
+
+/// Returns `true` when `a` and `b` share at least one named tag in `kind` (`TAG_KIND_ITEM` or `TAG_KIND_FLUID`).
+pub fn RegistryCache.share_any_tag(mut rc: RegistryCache, kind: u8, a: u64, b: u64) -> bool needs { marrow.Data } {
+    if a == 0u64 || b == 0u64 { return false }
+    rc_sync_rev(mut rc)
+    let is_item: bool = kind == marrow.TAG_KIND_ITEM
+    let has_a: bool = if is_item { rc.item_tag_hashes.contains(a) } else { rc.fluid_tag_hashes.contains(a) }
+    if !has_a {
+        let names: Vec<str> = query_entry_tag_names(kind, a)
+        let hs: Vec<u64> = Vec.with_capacity<u64>(names.len())
+        let i: u64 = 0u64
+        while i < names.len() { hs.push(id_hash_str(names[i])); i += 1u64 }
+        if is_item {
+            if rc.item_tag_hashes.len() > 2048u64 { rc.item_tag_hashes = Map.new<u64, Vec<u64>>() }
+            let _ = rc.item_tag_hashes.insert(a, move hs)
+        } else {
+            if rc.fluid_tag_hashes.len() > 512u64 { rc.fluid_tag_hashes = Map.new<u64, Vec<u64>>() }
+            let _ = rc.fluid_tag_hashes.insert(a, move hs)
+        }
+    }
+    let bk: resource.ResourceKey = resource.key_from_bits(b)
+    if is_item {
+        if rc.item_tag_hashes.get_view(a) is .Some(tags) {
+            let i: u64 = 0u64
+            while i < tags.len() {
+                if marrow.Data.tag_has(tags[i], bk) { return true }
+                i += 1u64
+            }
+        }
+    } else {
+        if rc.fluid_tag_hashes.get_view(a) is .Some(tags) {
+            let i: u64 = 0u64
+            while i < tags.len() {
+                if marrow.Data.tag_has(tags[i], bk) { return true }
+                i += 1u64
+            }
+        }
+    }
+    false
+}
+
+/// Resolves and caches a canonical block-state string to its numeric `state_id`.
+pub fn RegistryCache.resolve_state(mut rc: RegistryCache, name: str) -> u32 needs { marrow.WorldRead } {
+    if name.is_empty() { return 0u32 }
+    if rc.state_ids.lookup(name) is .Some(sid) { return sid }
+    let sid: u32 = marrow.WorldRead.block_state_id(name) ?? 0u32
+    if sid != 0u32 {
+        if rc.state_ids.len() > 2048u64 { rc.state_ids = Map.new<str, u32>() }
+        let _ = rc.state_ids.insert(name.clone(), sid)
+    }
+    sid
+}
+
+/// Reads the canonical block-state name for `state_id` (empty if unknown/air).
+pub fn read_block_state_name(state_id: u32) -> str needs { marrow.WorldRead } {
+    if state_id == 0u32 { return "" }
+    let buf: [u8; 512] = [0u8; 512]
+    let n: i64 = marrow.WorldRead.block_state_name(state_id, mut buf)
+    if n <= 0i64 || n.to_u64() > 512u64 { return "" }
+    try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+}
+
+/// Reads the canonical dimension ID string (`"ns:path"`) for `dim`.
+pub fn read_dim_name(dim: i32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: i64 = marrow.WorldRead.dimension_name(dim, mut buf)
+    if n <= 0i64 || n.to_u64() > 128u64 { return "" }
+    try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+}
+
+/// Returns `max_stack` for `(item_hash, meta_id)` (defaults to `64` if unknown).
+pub fn query_max_stack(item_hash: u64, meta_id: u32) -> i32 needs { marrow.WorldRead } {
+    if item_hash == 0u64 { return 64i32 }
+    if marrow.WorldRead.item_details_for(item_hash, meta_id) is .Some(det) {
+        if det.max_stack >= 1u32 && det.max_stack <= 99u32 {
+            return det.max_stack.to_i32()
+        }
+    }
+    64i32
+}
+
+/// Reads `(damage, max_damage)` for a `SavedStack`.
+pub fn query_damage(s: SavedStack) -> (u32, u32) needs { marrow.WorldRead } {
+    if s.is_empty() { return (0u32, 0u32) }
+    if marrow.WorldRead.item_details_for(s.item_hash, s.meta_id) is .Some(det) {
+        return (det.damage, det.max_damage)
+    }
+    if mcp1_get_key(s.mcp1.view_of(), component.KEY_DAMAGE) is .Some(raw) {
+        if raw.len() == 4u64 {
+            return (wire.get_u32_le(raw.view_of(), 0u64), 1u32)
+        }
+    }
+    (0u32, 0u32)
+}
+
+/// Evaluates an `InspectSubject` on `s` (returns `-1` when absent, matching upstream `val.orElse(-1)`).
+pub fn eval_inspect_subject(ids: IdCache, subj: InspectSubject, s: SavedStack) -> i64 needs { marrow.WorldRead } {
+    if s.is_empty() { return -1i64 }
+    match subj {
+        .None => -1i64,
+        .Durability => {
+            let (dmg, max_dmg): (u32, u32) = query_damage(s)
+            if max_dmg == 0u32 { return -1i64 }
+            let rem: u64 = if dmg >= max_dmg { 0u64 } else { (max_dmg - dmg).to_u64() }
+            ((rem * 100u64) / max_dmg.to_u64()).to_i64()
+        },
+        .Fluid => {
+            let one: SavedStack = s.with_count(1i32)
+            let .Some(fi) = inspect_item_fluid(ids, one) else { return -1i64 }
+            if fi.capacity <= 0i64 { return 0i64 }
+            (fi.amount * 100i64) / fi.capacity
+        },
+        .Energy => {
+            let one: SavedStack = s.with_count(1i32)
+            let .Some((amt, cap)) = inspect_item_energy(one) else { return -1i64 }
+            if cap <= 0i64 { return 0i64 }
+            (amt * 100i64) / cap
+        },
+        .Enchant => {
+            let buf: [marrow.ItemEnchantment; 32] = [marrow.item_enchantment_empty(); 32]
+            let n: u32 = marrow.WorldRead.item_enchantments_for(s.item_hash, s.meta_id, mut buf)
+            if n == 0u32 { return -1i64 }
+            let best: u32 = 0u32
+            let i: u64 = 0u64
+            while i < n.to_u64() && i < 32u64 {
+                if buf[i].level > best { best = buf[i].level }
+                i += 1u64
+            }
+            best.to_i64()
+        },
+        .Food => {
+            let .Some(fi) = marrow.WorldRead.item_food(s.item_hash, s.meta_id) else { return -1i64 }
+            if fi.nutrition <= 0i32 && (fi.flags & 1u32) == 0u32 { return -1i64 }
+            fi.nutrition.to_i64()
+        },
+    }
+}
+
+/// Evaluates `SimpleItemMatcher` between a filter entry `fs` and candidate `cand`.
+pub fn match_simple_item(
+    mut rc: RegistryCache,
+    fs: SavedStack,
+    cand: SavedStack,
+    flags: ModuleFlags,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if fs.is_empty() || cand.is_empty() { return false }
+    if fs.item_hash == cand.item_hash {
+        if flags.match_damage {
+            let (d1, m1): (u32, u32) = query_damage(cand)
+            let (d2, _m2): (u32, u32) = query_damage(fs)
+            if m1 > 0u32 && d1 != d2 { return false }
+        }
+        if flags.match_components {
+            if !saved_same_item_and_meta(fs, cand) { return false }
+        }
+        return true
+    }
+    if flags.match_tags {
+        return rc.share_any_tag(marrow.TAG_KIND_ITEM, fs.item_hash, cand.item_hash)
+    }
+    false
+}
+
+/// Evaluates a single non-empty filter slot `fs` (plain item or smart filter) against `cand`.
+pub fn match_filter_entry_item(
+    mut rc: RegistryCache,
+    ids: IdCache,
+    is_fluid_mod: bool,
+    fs: SavedStack,
+    cand: SavedStack,
+    flags: ModuleFlags,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if fs.is_empty() || cand.is_empty() { return false }
+    if ids.filter_of(fs.item_hash) is .Some(fk) {
+        let fd: SmartFilterData = read_filter_from_mcp1(fs.mcp1.view_of(), fk)
+        return match fk {
+            .BulkItem => {
+                let hit: bool = false
+                let i: u64 = 0u64
+                while i < fd.bulk.len() {
+                    if !fd.bulk[i].is_empty() && match_simple_item(mut rc, fd.bulk[i], cand, flags) {
+                        hit = true
+                        break
+                    }
+                    i += 1u64
+                }
+                hit
+            },
+            .Mod => {
+                if fd.strings.is_empty() { return false }
+                let full: str = rc.item_id(ids, cand.item_hash)
+                if full.is_empty() { return false }
+                let ns: str = id_namespace(full)
+                let hit: bool = false
+                let i: u64 = 0u64
+                while i < fd.strings.len() {
+                    if fd.strings[i] == ns { hit = true; break }
+                    i += 1u64
+                }
+                hit
+            },
+            .Regex => {
+                if fd.strings.is_empty() { return false }
+                let full: str = rc.item_id(ids, cand.item_hash)
+                if full.is_empty() { return false }
+                let path: str = id_path(full)
+                let hit: bool = false
+                let i: u64 = 0u64
+                while i < fd.strings.len() {
+                    if regex_find(fd.strings[i], path) { hit = true; break }
+                    i += 1u64
+                }
+                hit
+            },
+            .Tag => {
+                if fd.strings.is_empty() { return false }
+                let ck: resource.ResourceKey = resource.key_from_bits(cand.item_hash)
+                let hit: bool = false
+                let i: u64 = 0u64
+                while i < fd.strings.len() {
+                    let th: u64 = id_hash_str(fd.strings[i])
+                    if marrow.Data.tag_has(th, ck) { hit = true; break }
+                    i += 1u64
+                }
+                hit
+            },
+            .Inspection => {
+                if fd.rules.is_empty() { return false }
+                let matched: u64 = 0u64
+                let i: u64 = 0u64
+                while i < fd.rules.len() {
+                    let r: InspectRule = fd.rules[i]
+                    let val: i64 = eval_inspect_subject(ids, r.subject, cand)
+                    if insp_op_eval(r.op, val, r.target.to_i64()) {
+                        if !fd.match_all { return true }
+                        matched += 1u64
+                    }
+                    i += 1u64
+                }
+                matched >= fd.rules.len()
+            },
+        }
+    }
+    if is_fluid_mod {
+        let f_one: SavedStack = fs.with_count(1i32)
+        let c_one: SavedStack = cand.with_count(1i32)
+        let fh: u64 = match inspect_item_fluid(ids, f_one) { .Some(x) => x.fluid_hash, .None => 0u64 }
+        let ch: u64 = match inspect_item_fluid(ids, c_one) { .Some(x) => x.fluid_hash, .None => 0u64 }
+        return fh == ch || (flags.match_tags && rc.share_any_tag(marrow.TAG_KIND_FLUID, fh, ch))
+    }
+    match_simple_item(mut rc, fs, cand, flags)
+}
+
+/// Counts non-empty slots in `md.filter`.
+@budget(max_heap_allocs: 0)
+pub fn filter_non_empty_count(md: ModuleData) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < md.filter.len() {
+        if !md.filter[i].is_empty() { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// Evaluates a module's full 9-slot filter against `cand` (matches upstream `Filter.test`).
+pub fn filter_test_item(
+    mut rc: RegistryCache,
+    ids: IdCache,
+    mk: ModuleKind,
+    md: ModuleData,
+    cand: SavedStack,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if cand.is_empty() { return false }
+    let flags: ModuleFlags = md.params.flags
+    let is_fluid: bool = module_is_fluid(mk)
+    let rr: bool = md.augment_count(ids, .FilterRoundRobin) > 0i32
+    let n_entries: u64 = filter_non_empty_count(md)
+    if rr && n_entries > 0u64 {
+        let want: u64 = md.rr_counter.to_u64() % n_entries
+        let seen: u64 = 0u64
+        let i: u64 = 0u64
+        while i < md.filter.len() {
+            if !md.filter[i].is_empty() {
+                if seen == want {
+                    return match_filter_entry_item(mut rc, ids, is_fluid, md.filter[i], cand, flags) == flags.white_list
+                }
+                seen += 1u64
+            }
+            i += 1u64
+        }
+        return !flags.white_list
+    }
+    let match_all: bool = flags.match_all
+    let i: u64 = 0u64
+    while i < md.filter.len() {
+        if !md.filter[i].is_empty() {
+            let one: bool = match_filter_entry_item(mut rc, ids, is_fluid, md.filter[i], cand, flags)
+            if (!match_all && one) || (match_all && !one) {
+                return match_all != flags.white_list
+            }
+        }
+        i += 1u64
+    }
+    match_all == flags.white_list
+}
+
+/// Evaluates a module's filter against a fluid hash (matches upstream `Filter.testFluid`).
+pub fn filter_test_fluid(
+    mut rc: RegistryCache,
+    ids: IdCache,
+    md: ModuleData,
+    fluid_hash: u64,
+) -> bool needs { marrow.Data } {
+    let flags: ModuleFlags = md.params.flags
+    let i: u64 = 0u64
+    while i < md.filter.len() {
+        if !md.filter[i].is_empty() {
+            let one: SavedStack = md.filter[i].with_count(1i32)
+            let fh: u64 = match inspect_item_fluid(ids, one) { .Some(x) => x.fluid_hash, .None => 0u64 }
+            if fh != 0u64 && (fh == fluid_hash || (flags.match_tags && rc.share_any_tag(marrow.TAG_KIND_FLUID, fh, fluid_hash))) {
+                return flags.white_list
+            }
+        }
+        i += 1u64
+    }
+    !flags.white_list
+}
+
+/// Advances `md.rr_counter` if `FilterRoundRobin` is installed; returns `true` when changed.
+@budget(max_heap_allocs: 0)
+pub fn filter_cycle_rr(ids: IdCache, mut md: ModuleData) -> bool {
+    if md.augment_count(ids, .FilterRoundRobin) <= 0i32 { return false }
+    let n: u64 = filter_non_empty_count(md)
+    if n == 0u64 { return false }
+    let next: u32 = ((md.rr_counter.to_u64() + 1u64) % n).to_u32()
+    if next == md.rr_counter { return false }
+    md.rr_counter = next
+    true
+}

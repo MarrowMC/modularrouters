@@ -1,0 +1,14 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "M": "modularrouters:blank_module",
+    "S": "modularrouters:sender_module_2"
+  },
+  "pattern": [
+    " S ",
+    "SMS"
+  ],
+  "result": {
+    "id": "modularrouters:distributor_module"
+  }
+}

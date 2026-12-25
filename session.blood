@@ -1,0 +1,1404 @@
+namespace modularrouters
+
+// Server-authoritative GUI session manager, strict-conservation slot-click
+// engine, `MFLocator` read/write helpers, nested Router <-> Module <-> Filter
+// navigation, `Bulk Item Filter` merge/load, and item-use / target-binding /
+// module-validation handlers.
+
+/// One player's active server-authoritative GUI session (never persisted).
+pub struct GuiSession {
+    /// Unique monotonic session ID.
+    pub id: u32
+    /// Active `SCREEN_*` ID.
+    pub screen_id: u16
+    /// Backing item or router locator.
+    pub loc: MFLocator
+    /// Server-authoritative cursor-carried stack (refunded on close/leave/break).
+    pub carried: SavedStack
+    /// Ghost sample stack for Mod Filter / Tag Filter screens.
+    pub sample: SavedStack
+    /// Last synced router revision (for live periodic updates while open).
+    pub last_router_rev: u64
+}
+
+/// Authoritative server-side runtime state.
+pub struct ServerState {
+    /// Active common/client config.
+    pub cfg: MrConfig
+    /// Authoritative world state (routers + template frames).
+    pub world: MrWorld
+    /// Open GUI sessions keyed by `player_id`.
+    pub sessions: Map<u32, GuiSession>
+    /// Next session ID counter.
+    pub next_session_id: u32
+    /// Per-player C2S rate-limit buckets.
+    pub rate: Map<u32, RateBucket>
+    /// PRNG state for random distributor / sync upgrade / etc.
+    pub rng: u64
+    /// `true` after `on_world_load` until initial `PortBus` + `set_block_imitate` re-apply completes.
+    pub needs_world_rebind: bool
+}
+
+/// Creates a fresh `ServerState`.
+pub fn ServerState.new() -> ServerState {
+    ServerState {
+        cfg: MrConfig.default(),
+        world: MrWorld.new(),
+        sessions: Map.new<u32, GuiSession>(),
+        next_session_id: 1u32,
+        rate: Map.new<u32, RateBucket>(),
+        rng: 0x51F2_A3C4_99E1_007Bu64,
+        needs_world_rebind: false,
+    }
+}
+
+/// Pure, strict-conservation click between `slot` (capacity `slot_cap`, `can_place` for `carried`)
+/// and `carried` for `CLICK_LEFT` and `CLICK_RIGHT`.
+/// Returns `true` if either stack changed.
+pub fn apply_real_slot_click(
+    mut slot: SavedStack,
+    mut carried: SavedStack,
+    action: u8,
+    slot_cap: i32,
+    item_max_stack: i32,
+    can_place_carried: bool,
+) -> bool {
+    let cap: i32 = clamp_i32(if slot_cap < item_max_stack { slot_cap } else { item_max_stack }, 0i32, 99i32)
+    if action == CLICK_LEFT {
+        if carried.is_empty() {
+            if slot.is_empty() { return false }
+            carried = slot.clone_stack()
+            slot = SavedStack.empty()
+            return true
+        }
+        if !can_place_carried || cap <= 0i32 { return false }
+        if slot.is_empty() {
+            let put: i32 = if carried.count < cap { carried.count } else { cap }
+            slot = carried.with_count(put)
+            carried = carried.with_count(carried.count - put)
+            return true
+        }
+        if saved_same_item_and_meta(slot, carried) {
+            let space: i32 = cap - slot.count
+            if space <= 0i32 { return false }
+            let put: i32 = if carried.count < space { carried.count } else { space }
+            slot.count += put
+            carried = carried.with_count(carried.count - put)
+            return true
+        }
+        // Swap only when the entire carried stack fits inside `cap`.
+        if carried.count > cap { return false }
+        let tmp: SavedStack = slot.clone_stack()
+        slot = carried.clone_stack()
+        carried = tmp
+        return true
+    }
+    if action == CLICK_RIGHT {
+        if carried.is_empty() {
+            if slot.is_empty() { return false }
+            let take: i32 = (slot.count + 1i32) / 2i32
+            carried = slot.with_count(take)
+            slot = slot.with_count(slot.count - take)
+            return true
+        }
+        if !can_place_carried || cap <= 0i32 { return false }
+        if slot.is_empty() {
+            slot = carried.with_count(1i32)
+            carried = carried.with_count(carried.count - 1i32)
+            return true
+        }
+        if saved_same_item_and_meta(slot, carried) {
+            if slot.count >= cap { return false }
+            slot.count += 1i32
+            carried = carried.with_count(carried.count - 1i32)
+            return true
+        }
+        if carried.count > cap { return false }
+        let tmp: SavedStack = slot.clone_stack()
+        slot = carried.clone_stack()
+        carried = tmp
+        return true
+    }
+    false
+}
+
+/// Applies a ghost-slot click (never consumes or mutates `carried`!).
+/// When `allow_count` is `true` (Extruder Mk2 template): LMB decrements, RMB increments, Shift clears.
+pub fn apply_ghost_slot_click(mut slot: SavedStack, carried: SavedStack, action: u8, allow_count: bool, max_stack: i32) -> bool {
+    if action == CLICK_SHIFT {
+        if slot.is_empty() { return false }
+        slot = SavedStack.empty()
+        return true
+    }
+    if !allow_count {
+        if carried.is_empty() {
+            if slot.is_empty() { return false }
+            slot = SavedStack.empty()
+            return true
+        }
+        slot = carried.with_count(1i32)
+        return true
+    }
+    // Extruder Mk2 template semantics (matches upstream `Extruder2ModuleMenu.slotClickExtraSlot`).
+    if !carried.is_empty() && (slot.is_empty() || slot.item_hash != carried.item_hash) {
+        let cnt: i32 = if action == CLICK_RIGHT { 1i32 } else { clamp_i32(carried.count, 1i32, max_stack) }
+        slot = carried.with_count(cnt)
+        return true
+    }
+    if !slot.is_empty() {
+        if action == CLICK_RIGHT {
+            let next: i32 = clamp_i32(slot.count + 1i32, 1i32, max_stack)
+            if next == slot.count { return false }
+            slot.count = next
+            return true
+        } else if action == CLICK_LEFT {
+            slot = slot.with_count(slot.count - 1i32)
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `player_id` is alive and not in spectator mode.
+pub fn is_player_alive_active(player_id: u32) -> bool needs { marrow.WorldRead } {
+    if player_id == 0u32 { return false }
+    if marrow.WorldRead.player_vitals(player_id) is .Some(v) {
+        if (v.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 || v.health <= 0.0f32 { return false }
+        if v.game_mode == marrow.GAME_MODE_SPECTATOR { return false }
+    }
+    true
+}
+
+/// Returns `true` when `player_id` holds an `override_card` in main hand or offhand.
+pub fn player_holds_override(ids: IdCache, player_id: u32) -> bool needs { marrow.WorldRead } {
+    let sel: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+    if sel <= marrow.PLAYER_MAX_HOTBAR_SLOT {
+        let ms: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, sel.to_u16())
+        if !marrow.stack_handle_is_empty(ms) && ms.key.bits == ids.override_card { return true }
+    }
+    let os: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, PLAYER_OFFHAND_SLOT)
+    !marrow.stack_handle_is_empty(os) && os.key.bits == ids.override_card
+}
+
+/// Returns `OwnerInfo` for an online `player_id`.
+pub fn player_owner_info(player_id: u32) -> OwnerInfo needs { marrow.WorldRead } {
+    let u: Uuid128 = match marrow.WorldRead.player_uuid(player_id) {
+        .Some((hi, lo)) => Uuid128 { hi: hi, lo: lo },
+        .None => UUID_NIL,
+    }
+    let nm: str = marrow.WorldRead.player_name(player_id)
+    OwnerInfo { uuid: u, name: move nm }
+}
+
+/// Checks whether `player_id` is permitted to interact with `r`.
+pub fn is_player_permitted(ids: IdCache, r: RouterNode, player_id: u32) -> bool needs { marrow.WorldRead } {
+    let u: Uuid128 = match marrow.WorldRead.player_uuid(player_id) {
+        .Some((hi, lo)) => Uuid128 { hi: hi, lo: lo },
+        .None => UUID_NIL,
+    }
+    r.is_permitted_uuid(u, player_holds_override(ids, player_id))
+}
+
+/// Checks whether `player_id` is in the same dimension and within `ROUTER_REACH_SQ` of `pos`.
+pub fn is_player_in_reach(player_id: u32, pos: DimPos) -> bool needs { marrow.WorldRead } {
+    if marrow.WorldRead.player_dim(player_id) != pos.dim { return false }
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    let dx: f64 = pos.x.to_f64() + 0.5f64 - pp.x
+    let dy: f64 = pos.y.to_f64() + 0.5f64 - pp.y
+    let dz: f64 = pos.z.to_f64() + 0.5f64 - pp.z
+    dx * dx + dy * dy + dz * dz <= ROUTER_REACH_SQ
+}
+
+/// Inserts `stack` into `player_id`'s main+hotbar inventory (`0..35`), dropping any overflow at their feet.
+/// Preserves full `MCP1` components; skips `locked_slot` when merging.
+pub fn give_or_drop_to_player(player_id: u32, mut stack: SavedStack, locked_slot: Option<u16>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if stack.is_empty() { return }
+    let live: marrow.StackHandle = saved_to_live(mut stack)
+    let mid: u32 = stack_meta_id(live)
+    let ms: i32 = query_max_stack(stack.item_hash, mid)
+    let rem: i32 = stack.count
+    // Pass 1: merge into matching stacks.
+    let s1: u16 = 0u16
+    while s1 < PLAYER_MAIN_SLOTS && rem > 0i32 {
+        let is_locked: bool = match locked_slot { .Some(ls) => ls == s1, .None => false }
+        if !is_locked {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s1)
+            if !marrow.stack_handle_is_empty(sh) && sh.key.bits == stack.item_hash {
+                let cur: SavedStack = saved_from_live(sh)
+                if saved_same_item_and_meta(cur, stack) && cur.count < ms {
+                    let put: i32 = if rem < ms - cur.count { rem } else { ms - cur.count }
+                    if marrow.WorldWrite.set_player_slot(player_id, s1, make_stack_handle(stack.item_hash, (cur.count + put).to_i64(), mid)) {
+                        rem -= put
+                    }
+                }
+            }
+        }
+        s1 += 1u16
+    }
+    // Pass 2: empty slots.
+    let s2: u16 = 0u16
+    while s2 < PLAYER_MAIN_SLOTS && rem > 0i32 {
+        let is_locked: bool = match locked_slot { .Some(ls) => ls == s2, .None => false }
+        if !is_locked {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s2)
+            if marrow.stack_handle_is_empty(sh) {
+                let put: i32 = if rem < ms { rem } else { ms }
+                if marrow.WorldWrite.set_player_slot(player_id, s2, make_stack_handle(stack.item_hash, put.to_i64(), mid)) {
+                    rem -= put
+                }
+            }
+        }
+        s2 += 1u16
+    }
+    if rem > 0i32 {
+        let dim: i32 = marrow.WorldRead.player_dim(player_id)
+        let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+        let dp: marrow.Vec3d = marrow.Vec3d { x: pp.x, y: pp.y + 0.5f64, z: pp.z }
+        let z: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        let _ = marrow.WorldWrite.drop_item_ex(dim, dp, z, make_stack_handle(stack.item_hash, rem.to_i64(), mid), 0i32)
+    }
+}
+
+/// Captures `player_id`'s main+hotbar inventory (`0..36`) into a `Vec<SavedStack>`.
+pub fn read_player_inv_36(player_id: u32) -> Vec<SavedStack> needs { marrow.WorldRead } {
+    let out: Vec<SavedStack> = Vec.with_capacity<SavedStack>(36u64)
+    let s: u16 = 0u16
+    while s < 36u16 {
+        out.push(saved_from_live(marrow.WorldRead.player_slot_get(player_id, s)))
+        s += 1u16
+    }
+    out
+}
+
+/// Writes `s` into `player_id`'s inventory `slot`.
+pub fn write_player_slot(player_id: u32, slot: u16, mut s: SavedStack) -> bool needs { marrow.WorldWrite } {
+    let sh: marrow.StackHandle = saved_to_live(mut s)
+    marrow.WorldWrite.set_player_slot(player_id, slot, sh)
+}
+
+/// Sends an `S2cPacket` to `player_id`.
+pub fn send_s2c_player(player_id: u32, pkt: S2cPacket) needs { marrow.Net } {
+    let raw: Vec<u8> = encode_s2c(pkt)
+    if raw.len() <= NET_BUF_BYTES {
+        let _ = marrow.Net.send_player(player_id, net_ch_s2c(), raw.view_of())
+    }
+}
+
+/// Broadcasts `MimicEntry` changes to all online players.
+pub fn broadcast_mimics(entries: Vec<MimicEntry>, reset: bool) needs { marrow.WorldRead, marrow.Net } {
+    if entries.is_empty() && !reset { return }
+    let pids: [u32; 128] = [0u32; 128]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    if n == 0u32 { return }
+    // Chunk into batches of 128 entries.
+    let start: u64 = 0u64
+    let first: bool = true
+    while start < entries.len() || (first && reset) {
+        let end: u64 = if start + 128u64 < entries.len() { start + 128u64 } else { entries.len() }
+        let batch: Vec<MimicEntry> = Vec.with_capacity<MimicEntry>(end - start)
+        let i: u64 = start
+        while i < end {
+            batch.push(MimicEntry { pos: entries[i].pos, state_name: entries[i].state_name.clone(), is_router: entries[i].is_router })
+            i += 1u64
+        }
+        let raw: Vec<u8> = encode_s2c(.Mimics { reset: first && reset, entries: move batch })
+        let pi: u64 = 0u64
+        while pi < n.to_u64() && pi < 128u64 {
+            let _ = marrow.Net.send_player(pids[pi], net_ch_s2c(), raw.view_of())
+            pi += 1u64
+        }
+        first = false
+        start = end
+        if entries.is_empty() { break }
+    }
+}
+
+/// Sends all active mimics (camouflaged routers + template frames) to a single joining player.
+pub fn send_all_mimics_to(w: MrWorld, player_id: u32) needs { marrow.Net } {
+    let all: Vec<MimicEntry> = Vec.new<MimicEntry>()
+    let rk: [DimPos] = w.routers.keys_view()
+    let i: u64 = 0u64
+    while i < rk.len() {
+        if w.routers.get_view(rk[i]) is .Some(r) {
+            if !r.camo_state.is_empty() {
+                all.push(MimicEntry { pos: r.pos, state_name: r.camo_state.clone(), is_router: true })
+            }
+        }
+        i += 1u64
+    }
+    let fk: [DimPos] = w.frames.keys_view()
+    let j: u64 = 0u64
+    while j < fk.len() {
+        if w.frames.get_view(fk[j]) is .Some(tf) {
+            if !tf.camo_state.is_empty() {
+                all.push(MimicEntry { pos: tf.pos, state_name: tf.camo_state.clone(), is_router: false })
+            }
+        }
+        j += 1u64
+    }
+    let start: u64 = 0u64
+    let first: bool = true
+    while start < all.len() || first {
+        let end: u64 = if start + 128u64 < all.len() { start + 128u64 } else { all.len() }
+        let batch: Vec<MimicEntry> = Vec.with_capacity<MimicEntry>(end - start)
+        let k: u64 = start
+        while k < end {
+            batch.push(MimicEntry { pos: all[k].pos, state_name: all[k].state_name.clone(), is_router: all[k].is_router })
+            k += 1u64
+        }
+        send_s2c_player(player_id, .Mimics { reset: first, entries: move batch })
+        first = false
+        start = end
+        if all.is_empty() { break }
+    }
+}
+
+/// Sends a batch of `BeamEvent`s to players tracking the router's chunk (and same-dim fallback).
+pub fn broadcast_beams(beams: Vec<BeamEvent>) needs { marrow.WorldRead, marrow.Net } {
+    if beams.is_empty() { return }
+    let raw: Vec<u8> = encode_s2c(.Beams { beams: clone_beams(beams) })
+    if raw.len() > NET_BUF_BYTES { return }
+    let p0: DimPos = beams[0u64].src
+    let sent: bool = marrow.Net.send_tracking(p0.dim, p0.x >> 4i32, p0.z >> 4i32, net_ch_s2c(), raw.view_of())
+    if !sent {
+        let pids: [u32; 128] = [0u32; 128]
+        let n: u32 = marrow.WorldRead.player_list(mut pids)
+        let i: u64 = 0u64
+        while i < n.to_u64() && i < 128u64 {
+            if marrow.WorldRead.player_dim(pids[i]) == p0.dim {
+                let _ = marrow.Net.send_player(pids[i], net_ch_s2c(), raw.view_of())
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn clone_beams(xs: Vec<BeamEvent>) -> Vec<BeamEvent> {
+    let out: Vec<BeamEvent> = Vec.with_capacity<BeamEvent>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() { out.push(xs[i]); i += 1u64 }
+    out
+}
+
+/// Maps a `FilterKind` to its `SCREEN_*` ID.
+@budget(max_heap_allocs: 0)
+pub fn screen_for_filter(fk: FilterKind) -> u16 {
+    match fk {
+        .BulkItem => SCREEN_BULK_FILTER,
+        .Mod => SCREEN_MOD_FILTER,
+        .Tag => SCREEN_TAG_FILTER,
+        .Regex => SCREEN_REGEX_FILTER,
+        .Inspection => SCREEN_INSPECTION_FILTER,
+    }
+}
+
+/// Validates that `loc` is still accessible by `player_id` and builds a `ScreenSnapshot`.
+pub fn build_session_snapshot(
+    srv: ServerState,
+    ids: IdCache,
+    player_id: u32,
+    sess: GuiSession,
+    is_open: bool,
+) -> Option<ScreenSnapshot> needs { marrow.WorldRead } {
+    if !is_player_alive_active(player_id) { return .None }
+    let loc: MFLocator = sess.loc
+    let snap: ScreenSnapshot = ScreenSnapshot.empty()
+    snap.session_id = sess.id
+    snap.screen_id = sess.screen_id
+    snap.is_open = is_open
+    snap.loc = loc
+    snap.carried = sess.carried.clone_stack()
+    snap.sample = sess.sample.clone_stack()
+    snap.player_inv = read_player_inv_36(player_id)
+
+    if loc.is_router_backed() {
+        if !is_player_in_reach(player_id, loc.pos) { return .None }
+        let .Some(r) = srv.world.routers.get_view(loc.pos) else { return .None }
+        if !is_player_permitted(ids, r, player_id) { return .None }
+        snap.router_facing = r.facing
+        snap.router_rs = r.redstone
+        snap.router_eco = r.eco_mode
+        snap.router_energy_dir = r.energy_dir
+        snap.router_energy = r.energy
+        snap.router_energy_cap = r.energy_cap
+        snap.router_energy_xfer = r.energy_xfer
+        snap.router_tick_rate = r.effective_tick_rate(srv.cfg)
+        snap.router_ipt = r.items_per_tick
+        snap.router_fluid_rate = r.fluid_xfer_rate
+    }
+
+    match loc.kind {
+        .Router => {
+            let .Some(r) = srv.world.routers.get_view(loc.pos) else { return .None }
+            snap.screen_id = SCREEN_ROUTER
+            snap.buffer = r.buffer.clone_stack()
+            snap.modules = clone_stacks(r.modules)
+            snap.upgrades = clone_stacks(r.upgrades)
+        },
+        .HeldModule => {
+            let st: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, loc.hand_slot))
+            let .Some(mk) = ids.module_of(st.item_hash) else { return .None }
+            snap.screen_id = SCREEN_MODULE
+            snap.mod_kind = mk
+            snap.mod_data = read_module_from_mcp1(st.mcp1.view_of())
+        },
+        .RouterModule => {
+            let .Some(r) = srv.world.routers.get_view(loc.pos) else { return .None }
+            if loc.router_slot.to_u64() >= N_MODULE_SLOTS { return .None }
+            let st: SavedStack = r.modules[loc.router_slot.to_u64()].clone_stack()
+            let .Some(mk) = ids.module_of(st.item_hash) else { return .None }
+            snap.screen_id = SCREEN_MODULE
+            snap.mod_kind = mk
+            snap.mod_data = read_module_from_mcp1(st.mcp1.view_of())
+        },
+        .HeldFilter => {
+            let st: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, loc.hand_slot))
+            let .Some(fk) = ids.filter_of(st.item_hash) else { return .None }
+            snap.screen_id = screen_for_filter(fk)
+            snap.flt_kind = fk
+            snap.flt_data = read_filter_from_mcp1(st.mcp1.view_of(), fk)
+        },
+        .HeldModuleFilter | .RouterModuleFilter => {
+            let mst: SavedStack = if loc.kind == .HeldModuleFilter {
+                saved_from_live(marrow.WorldRead.player_slot_get(player_id, loc.hand_slot))
+            } else {
+                let .Some(r) = srv.world.routers.get_view(loc.pos) else { return .None }
+                if loc.router_slot.to_u64() >= N_MODULE_SLOTS { return .None }
+                r.modules[loc.router_slot.to_u64()].clone_stack()
+            }
+            if ids.module_of(mst.item_hash).is_none() || loc.filter_slot.to_u64() >= N_FILTER_SLOTS { return .None }
+            let md: ModuleData = read_module_from_mcp1(mst.mcp1.view_of())
+            let fst: SavedStack = md.filter[loc.filter_slot.to_u64()].clone_stack()
+            let .Some(fk) = ids.filter_of(fst.item_hash) else { return .None }
+            snap.screen_id = screen_for_filter(fk)
+            snap.flt_kind = fk
+            snap.flt_data = read_filter_from_mcp1(fst.mcp1.view_of(), fk)
+        },
+        .HeldSync => {
+            let st: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, loc.hand_slot))
+            if ids.upgrade_of(st.item_hash) != .Some(.Sync) { return .None }
+            snap.screen_id = SCREEN_SYNC_UPGRADE
+            snap.sync_tuning = read_upgrade_from_mcp1(st.mcp1.view_of()).sync_tuning % srv.cfg.base_tick_rate
+        },
+        .RouterSync => {
+            let .Some(r) = srv.world.routers.get_view(loc.pos) else { return .None }
+            if loc.router_slot.to_u64() >= N_UPGRADE_SLOTS { return .None }
+            let st: SavedStack = r.upgrades[loc.router_slot.to_u64()].clone_stack()
+            if ids.upgrade_of(st.item_hash) != .Some(.Sync) { return .None }
+            snap.screen_id = SCREEN_SYNC_UPGRADE
+            snap.sync_tuning = read_upgrade_from_mcp1(st.mcp1.view_of()).sync_tuning % srv.cfg.base_tick_rate
+        },
+        .None => return .None,
+    }
+    .Some(move snap)
+}
+
+/// Closes `player_id`'s open session (if any), safely refunding any carried stack.
+pub fn close_player_session(mut srv: ServerState, player_id: u32, notify_client: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(sess) = srv.sessions.remove(player_id) else { return }
+    if !sess.carried.is_empty() {
+        let car: SavedStack = sess.carried.clone_stack()
+        give_or_drop_to_player(player_id, mut car, .None)
+    }
+    if notify_client {
+        send_s2c_player(player_id, .CloseScreen { session_id: sess.id })
+    }
+}
+
+/// Closes all open sessions backed by the router at `pos` (called on block break).
+pub fn close_sessions_for_router(mut srv: ServerState, pos: DimPos) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let keys: [u32] = srv.sessions.keys_view()
+    let to_close: Vec<u32> = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let pid: u32 = keys[i]
+        if srv.sessions.get_view(pid) is .Some(s) {
+            if s.loc.is_router_backed() && s.loc.pos == pos { to_close.push(pid) }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < to_close.len() {
+        close_player_session(mut srv, to_close[j], true)
+        j += 1u64
+    }
+}
+
+/// Opens (or transitions) `player_id`'s GUI session to `loc`, refunding any prior carried stack first.
+pub fn open_player_session(mut srv: ServerState, ids: IdCache, player_id: u32, loc: MFLocator) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    // Refund any carried stack from a prior session before switching.
+    if srv.sessions.remove(player_id) is .Some(prev) {
+        if !prev.carried.is_empty() {
+            let car: SavedStack = prev.carried.clone_stack()
+            give_or_drop_to_player(player_id, mut car, loc.locked_player_slot())
+        }
+    }
+    let sid: u32 = srv.next_session_id
+    srv.next_session_id += 1u32
+    if srv.next_session_id == 0u32 { srv.next_session_id = 1u32 }
+    let sess: GuiSession = GuiSession {
+        id: sid,
+        screen_id: SCREEN_ROUTER,
+        loc: loc,
+        carried: SavedStack.empty(),
+        sample: SavedStack.empty(),
+        last_router_rev: 0u64,
+    }
+    let .Some(snap) = build_session_snapshot(srv, ids, player_id, sess, true) else {
+        return false
+    }
+    sess.screen_id = snap.screen_id
+    if loc.is_router_backed() {
+        if srv.world.routers.get_view(loc.pos) is .Some(r) { sess.last_router_rev = r.rev }
+    }
+    let _ = srv.sessions.insert(player_id, move sess)
+    send_s2c_player(player_id, .Screen { snap: move snap })
+    true
+}
+
+priv fn sync_session(mut srv: ServerState, ids: IdCache, player_id: u32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(sess) = srv.sessions.remove(player_id) else { return }
+    let .Some(snap) = build_session_snapshot(srv, ids, player_id, sess, false) else {
+        if !sess.carried.is_empty() {
+            let car: SavedStack = sess.carried.clone_stack()
+            give_or_drop_to_player(player_id, mut car, .None)
+        }
+        send_s2c_player(player_id, .CloseScreen { session_id: sess.id })
+        return
+    }
+    if sess.loc.is_router_backed() {
+        if srv.world.routers.get_view(sess.loc.pos) is .Some(r) { sess.last_router_rev = r.rev }
+    }
+    let _ = srv.sessions.insert(player_id, move sess)
+    send_s2c_player(player_id, .Screen { snap: move snap })
+}
+
+priv fn save_module_at_loc(
+    mut srv: ServerState,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    player_id: u32,
+    loc: MFLocator,
+    mk: ModuleKind,
+    md: ModuleData,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if loc.kind == .HeldModule || loc.kind == .HeldModuleFilter {
+        let st: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, loc.hand_slot))
+        if ids.module_of(st.item_hash) != .Some(mk) { return false }
+        if !write_module_to_saved_live(mut st, mk, md) { return false }
+        return write_player_slot(player_id, loc.hand_slot, mut st)
+    }
+    if loc.kind == .RouterModule || loc.kind == .RouterModuleFilter {
+        let .Some(r) = srv.world.routers.remove(loc.pos) else { return false }
+        let idx: u64 = loc.router_slot.to_u64()
+        let ok: bool = false
+        if idx < N_MODULE_SLOTS && ids.module_of(r.modules[idx].item_hash) == .Some(mk) {
+            if write_module_to_saved_live(mut r.modules[idx], mk, md) {
+                let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, srv.cfg, srv.world.global_tick)
+                if st_ch { router_sync_blockstate(mut rc, r) }
+                if camo_ch {
+                    let me: Vec<MimicEntry> = Vec.new<MimicEntry>()
+                    me.push(MimicEntry { pos: r.pos, state_name: r.camo_state.clone(), is_router: true })
+                    broadcast_mimics(me, false)
+                }
+                srv.world.dirty = true
+                ok = true
+            }
+        }
+        let _ = srv.world.routers.insert(loc.pos, move r)
+        return ok
+    }
+    false
+}
+
+priv fn load_module_at_loc(srv: ServerState, ids: IdCache, player_id: u32, loc: MFLocator) -> Option<(ModuleKind, ModuleData)> needs { marrow.WorldRead } {
+    let st: SavedStack = if loc.kind == .HeldModule || loc.kind == .HeldModuleFilter {
+        saved_from_live(marrow.WorldRead.player_slot_get(player_id, loc.hand_slot))
+    } else if loc.kind == .RouterModule || loc.kind == .RouterModuleFilter {
+        let .Some(r) = srv.world.routers.get_view(loc.pos) else { return .None }
+        if loc.router_slot.to_u64() >= N_MODULE_SLOTS { return .None }
+        r.modules[loc.router_slot.to_u64()].clone_stack()
+    } else {
+        return .None
+    }
+    let .Some(mk) = ids.module_of(st.item_hash) else { return .None }
+    .Some((mk, read_module_from_mcp1(st.mcp1.view_of())))
+}
+
+priv fn load_filter_at_loc(srv: ServerState, ids: IdCache, player_id: u32, loc: MFLocator) -> Option<(FilterKind, SmartFilterData)> needs { marrow.WorldRead } {
+    if loc.kind == .HeldFilter {
+        let st: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, loc.hand_slot))
+        let .Some(fk) = ids.filter_of(st.item_hash) else { return .None }
+        return .Some((fk, read_filter_from_mcp1(st.mcp1.view_of(), fk)))
+    }
+    if loc.kind == .HeldModuleFilter || loc.kind == .RouterModuleFilter {
+        let .Some((_mk, md)) = load_module_at_loc(srv, ids, player_id, loc) else { return .None }
+        if loc.filter_slot.to_u64() >= N_FILTER_SLOTS { return .None }
+        let fst: SavedStack = md.filter[loc.filter_slot.to_u64()].clone_stack()
+        let .Some(fk) = ids.filter_of(fst.item_hash) else { return .None }
+        return .Some((fk, read_filter_from_mcp1(fst.mcp1.view_of(), fk)))
+    }
+    .None
+}
+
+priv fn save_filter_at_loc(
+    mut srv: ServerState,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    player_id: u32,
+    loc: MFLocator,
+    fk: FilterKind,
+    fd: SmartFilterData,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if loc.kind == .HeldFilter {
+        let st: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, loc.hand_slot))
+        if ids.filter_of(st.item_hash) != .Some(fk) { return false }
+        if !write_filter_to_saved(mut st, fd) { return false }
+        return write_player_slot(player_id, loc.hand_slot, mut st)
+    }
+    if loc.kind == .HeldModuleFilter || loc.kind == .RouterModuleFilter {
+        let .Some((mk, md)) = load_module_at_loc(srv, ids, player_id, loc) else { return false }
+        let fi: u64 = loc.filter_slot.to_u64()
+        if fi >= N_FILTER_SLOTS || ids.filter_of(md.filter[fi].item_hash) != .Some(fk) { return false }
+        if !write_filter_to_saved(mut md.filter[fi], fd) { return false }
+        return save_module_at_loc(mut srv, mut rc, ids, player_id, loc, mk, md)
+    }
+    false
+}
+
+/// Merges unique items from `src_items` into a `BulkItem` `SmartFilterData`. Returns count added.
+pub fn bulk_filter_merge_items(mut fd: SmartFilterData, src_items: Vec<SavedStack>) -> i32 {
+    if fd.bulk.len() < N_BULK_FILTER_SLOTS { fd.bulk = empty_stacks(N_BULK_FILTER_SLOTS) }
+    let added: i32 = 0i32
+    let i: u64 = 0u64
+    while i < src_items.len() {
+        if !src_items[i].is_empty() {
+            let exists: bool = false
+            let free_idx: u64 = N_BULK_FILTER_SLOTS
+            let j: u64 = 0u64
+            while j < N_BULK_FILTER_SLOTS {
+                if fd.bulk[j].is_empty() {
+                    if free_idx == N_BULK_FILTER_SLOTS { free_idx = j }
+                } else if saved_same_item_and_meta(fd.bulk[j], src_items[i]) {
+                    exists = true
+                    break
+                }
+                j += 1u64
+            }
+            if !exists && free_idx < N_BULK_FILTER_SLOTS {
+                fd.bulk[free_idx] = src_items[i].with_count(1i32)
+                added += 1i32
+            }
+        }
+        i += 1u64
+    }
+    added
+}
+
+/// Validates a held module (left-click block/air) and sends feedback message to `player_id`.
+pub fn validate_held_module(srv: ServerState, ids: IdCache, player_id: u32, hand: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot: u16 = if hand == 1u8 {
+        PLAYER_OFFHAND_SLOT
+    } else {
+        let sel: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+        if sel > marrow.PLAYER_MAX_HOTBAR_SLOT { return }
+        sel.to_u16()
+    }
+    let st: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, slot))
+    let .Some(mk) = ids.module_of(st.item_hash) else { return }
+    let md: ModuleData = read_module_from_mcp1(st.mcp1.view_of())
+    if mk == .Player {
+        let pdim: str = read_dim_name(marrow.WorldRead.player_dim(player_id))
+        let msg: str = if srv.cfg.is_dim_blacklisted(pdim) {
+            "Player Module: dimension is blacklisted."
+        } else if !uuid_is_set(md.owner.uuid) {
+            "Player Module: no owner bound (sneak-right-click to bind)."
+        } else {
+            "Player Module: OK (owner: ${md.owner.name})."
+        }
+        let _ = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_ACTIONBAR, msg)
+        return
+    }
+    if !module_is_targeted(mk) { return }
+    if md.targets.is_empty() {
+        let _ = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_ACTIONBAR, "No target set.")
+        return
+    }
+    let pdim: i32 = marrow.WorldRead.player_dim(player_id)
+    let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    let ppos: DimPos = dpos(pdim, pp.x.to_i32(), pp.y.to_i32(), pp.z.to_i32())
+    let range: i32 = md.effective_range(ids, srv.cfg, mk)
+    let none_pos: DimPos = dpos(999999i32, 0i32, 0i32, 0i32)
+    let i: u64 = 0u64
+    while i < md.targets.len() {
+        let t: ModuleTarget = md.targets[i].clone_tgt()
+        let status: str = if !module_is_range_limited(mk) && (srv.cfg.is_dim_blacklisted(read_dim_name(pdim)) || srv.cfg.is_dim_blacklisted(read_dim_name(t.pos.dim))) {
+            "Bad dimension"
+        } else if module_is_range_limited(mk) && t.pos.dim != pdim {
+            "Different dimension"
+        } else if module_is_range_limited(mk) && dpos_dist_sq(ppos, t.pos) > range.to_i64() * range.to_i64() {
+            "Out of range (>${range})"
+        } else if !is_pos_loaded(t.pos) {
+            "Chunk not loaded"
+        } else if mk == .EnergyDistributor && !has_energy_handler(srv.world, none_pos, t.pos, t.face) {
+            "No energy handler"
+        } else if mk != .Fluid2 && mk != .EnergyDistributor && !has_item_inventory(srv.world, none_pos, t.pos, t.face) {
+            "Not an inventory"
+        } else {
+            "OK"
+        }
+        let msg: str = "Target (${t.pos.x}, ${t.pos.y}, ${t.pos.z} ${dir_name(t.face)}): ${status}"
+        let _ = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_SYSTEM, msg)
+        i += 1u64
+    }
+}
+
+priv fn shift_insert_into_player(player_id: u32, mut st: SavedStack, locked: Option<u16>) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.is_empty() { return false }
+    let live: marrow.StackHandle = saved_to_live(mut st)
+    let mid: u32 = stack_meta_id(live)
+    let ms: i32 = query_max_stack(st.item_hash, mid)
+    let orig: i32 = st.count
+    let rem: i32 = orig
+    // Merge pass (hotbar then main).
+    let s1: u16 = 0u16
+    while s1 < 36u16 && rem > 0i32 {
+        if locked != .Some(s1) {
+            let cur: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, s1))
+            if !cur.is_empty() && saved_same_item_and_meta(cur, st) && cur.count < ms {
+                let put: i32 = if rem < ms - cur.count { rem } else { ms - cur.count }
+                if marrow.WorldWrite.set_player_slot(player_id, s1, make_stack_handle(st.item_hash, (cur.count + put).to_i64(), mid)) {
+                    rem -= put
+                }
+            }
+        }
+        s1 += 1u16
+    }
+    let s2: u16 = 0u16
+    while s2 < 36u16 && rem > 0i32 {
+        if locked != .Some(s2) {
+            if marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(player_id, s2)) {
+                let put: i32 = if rem < ms { rem } else { ms }
+                if marrow.WorldWrite.set_player_slot(player_id, s2, make_stack_handle(st.item_hash, put.to_i64(), mid)) {
+                    rem -= put
+                }
+            }
+        }
+        s2 += 1u16
+    }
+    st = st.with_count(rem)
+    rem != orig
+}
+
+priv fn can_place_upgrade_in_router(r: RouterNode, ids: IdCache, slot_idx: u64, st: SavedStack) -> (bool, i32) {
+    let .Some(uk) = ids.upgrade_of(st.item_hash) else { return (false, 0i32) }
+    // One slot per upgrade type (except Energy, which can stack up to 64 per slot).
+    if uk != .Energy {
+        let i: u64 = 0u64
+        while i < N_UPGRADE_SLOTS {
+            if i != slot_idx && !r.upgrades[i].is_empty() && ids.upgrade_of(r.upgrades[i].item_hash) == .Some(uk) {
+                return (false, 0i32)
+            }
+            i += 1u64
+        }
+    }
+    (true, upgrade_stack_limit(uk))
+}
+
+priv fn can_place_augment_in_module(md: ModuleData, ids: IdCache, cfg: MrConfig, mk: ModuleKind, slot_idx: u64, st: SavedStack) -> (bool, i32) {
+    let .Some(ak) = ids.augment_of(st.item_hash) else { return (false, 0i32) }
+    let (br, mr): (i32, i32) = cfg.module_range(mk)
+    let mx: i32 = augment_max_for(ak, mk, br, mr)
+    if mx <= 0i32 { return (false, 0i32) }
+    // One slot per augment type (matches upstream AugmentHandler).
+    let i: u64 = 0u64
+    while i < N_AUGMENT_SLOTS {
+        if i != slot_idx && !md.augments[i].is_empty() && ids.augment_of(md.augments[i].item_hash) == .Some(ak) {
+            return (false, 0i32)
+        }
+        i += 1u64
+    }
+    (true, mx)
+}
+
+/// Dispatches a validated `C2sPacket` from `player_id` on the server thread.
+pub fn handle_c2s(
+    mut srv: ServerState,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    player_id: u32,
+    pkt: C2sPacket,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net, marrow.Save } {
+    if !is_player_alive_active(player_id) {
+        close_player_session(mut srv, player_id, true)
+        return
+    }
+    match pkt {
+        .ValidateModule { hand } => {
+            validate_held_module(srv, ids, player_id, hand)
+        },
+        .SaveCommonConfig { cfg } => {
+            if marrow.WorldRead.player_perm_level(player_id) < 2u8 {
+                let _ = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_ACTIONBAR, "Permission denied (requires operator level 2).")
+                return
+            }
+            let next: MrConfig = cfg.clone_cfg()
+            next.always_show_settings = srv.cfg.always_show_settings
+            next.module_gui_tint = srv.cfg.module_gui_tint
+            next.render_flying_items = srv.cfg.render_flying_items
+            next.held_shows_camo = srv.cfg.held_shows_camo
+            srv.cfg = next
+            save_common_config(srv.cfg)
+            // Mark all routers dirty for recompile with updated tick/range/energy settings.
+            let rk: [DimPos] = srv.world.routers.keys_view()
+            let kc: Vec<DimPos> = Vec.with_capacity<DimPos>(rk.len())
+            let i: u64 = 0u64
+            while i < rk.len() { kc.push(rk[i]); i += 1u64 }
+            let j: u64 = 0u64
+            while j < kc.len() {
+                if srv.world.routers.remove(kc[j]) is .Some(r) {
+                    r.dirty_compile = true
+                    let _ = srv.world.routers.insert(kc[j], move r)
+                }
+                j += 1u64
+            }
+            let pids: [u32; 128] = [0u32; 128]
+            let pn: u32 = marrow.WorldRead.player_list(mut pids)
+            let pi: u64 = 0u64
+            while pi < pn.to_u64() && pi < 128u64 {
+                send_s2c_player(pids[pi], .Config { cfg: srv.cfg.clone_cfg() })
+                pi += 1u64
+            }
+        },
+        .CloseGui { session_id } => {
+            if srv.sessions.get_view(player_id) is .Some(s) {
+                if s.id == session_id { close_player_session(mut srv, player_id, false) }
+            }
+        },
+        .Navigate { session_id, nav, idx } => {
+            let loc: MFLocator = match srv.sessions.get_view(player_id) {
+                .Some(s) => if s.id == session_id { s.loc } else { return },
+                .None => return,
+            }
+            let next_loc: MFLocator = if nav == NAV_BACK {
+                loc.parent()
+            } else if nav == NAV_ROUTER_MODULE && loc.kind == .Router && idx.to_u64() < N_MODULE_SLOTS {
+                MFLocator { kind: .RouterModule, pos: loc.pos, hand_slot: 0u16, router_slot: idx, filter_slot: 0u8 }
+            } else if nav == NAV_ROUTER_UPGRADE && loc.kind == .Router && idx.to_u64() < N_UPGRADE_SLOTS {
+                MFLocator { kind: .RouterSync, pos: loc.pos, hand_slot: 0u16, router_slot: idx, filter_slot: 0u8 }
+            } else if nav == NAV_MODULE_FILTER && idx.to_u64() < N_FILTER_SLOTS {
+                if loc.kind == .RouterModule {
+                    MFLocator { kind: .RouterModuleFilter, pos: loc.pos, hand_slot: 0u16, router_slot: loc.router_slot, filter_slot: idx }
+                } else if loc.kind == .HeldModule {
+                    MFLocator { kind: .HeldModuleFilter, pos: loc.pos, hand_slot: loc.hand_slot, router_slot: 0u8, filter_slot: idx }
+                } else {
+                    MFLocator.none()
+                }
+            } else {
+                MFLocator.none()
+            }
+            if next_loc.kind != .None {
+                let _ = open_player_session(mut srv, ids, player_id, next_loc)
+            }
+        },
+        .RouterSettings { session_id, redstone, eco_mode, energy_dir } => {
+            let loc: MFLocator = match srv.sessions.get_view(player_id) {
+                .Some(s) => if s.id == session_id && s.loc.kind == .Router { s.loc } else { return },
+                .None => return,
+            }
+            if !is_player_in_reach(player_id, loc.pos) { close_player_session(mut srv, player_id, true); return }
+            let .Some(r) = srv.world.routers.remove(loc.pos) else { close_player_session(mut srv, player_id, true); return }
+            if is_player_permitted(ids, r, player_id) {
+                r.redstone = redstone
+                if redstone == .Pulse { r.last_power = read_incoming_redstone(r.pos) }
+                if r.eco_mode != eco_mode {
+                    r.eco_mode = eco_mode
+                    r.eco_counter = srv.cfg.eco_timeout
+                }
+                r.energy_dir = energy_dir
+                r.rev += 1u64
+                srv.world.dirty = true
+            }
+            let _ = srv.world.routers.insert(loc.pos, move r)
+            sync_session(mut srv, ids, player_id)
+        },
+        .ModuleSettings { session_id, params } => {
+            let loc: MFLocator = match srv.sessions.get_view(player_id) {
+                .Some(s) => if s.id == session_id && (s.loc.kind == .HeldModule || s.loc.kind == .RouterModule) { s.loc } else { return },
+                .None => return,
+            }
+            if loc.is_router_backed() {
+                if !is_player_in_reach(player_id, loc.pos) { close_player_session(mut srv, player_id, true); return }
+                let .Some(r) = srv.world.routers.get_view(loc.pos) else { close_player_session(mut srv, player_id, true); return }
+                if !is_player_permitted(ids, r, player_id) { close_player_session(mut srv, player_id, true); return }
+            }
+            let .Some((mk, md)) = load_module_at_loc(srv, ids, player_id, loc) else { return }
+            md.params = params.sanitize()
+            let _ = save_module_at_loc(mut srv, mut rc, ids, player_id, loc, mk, md)
+            sync_session(mut srv, ids, player_id)
+        },
+        .SyncTuning { session_id, tuning } => {
+            let loc: MFLocator = match srv.sessions.get_view(player_id) {
+                .Some(s) => if s.id == session_id && (s.loc.kind == .HeldSync || s.loc.kind == .RouterSync) { s.loc } else { return },
+                .None => return,
+            }
+            let val: i32 = ((tuning % srv.cfg.base_tick_rate) + srv.cfg.base_tick_rate) % srv.cfg.base_tick_rate
+            if loc.kind == .HeldSync {
+                let st: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, loc.hand_slot))
+                if ids.upgrade_of(st.item_hash) == .Some(.Sync) {
+                    let ud: UpgradeData = read_upgrade_from_mcp1(st.mcp1.view_of())
+                    ud.sync_tuning = val
+                    if write_upgrade_to_saved(mut st, ud) { let _ = write_player_slot(player_id, loc.hand_slot, mut st) }
+                }
+            } else if is_player_in_reach(player_id, loc.pos) {
+                if srv.world.routers.remove(loc.pos) is .Some(r) {
+                    let idx: u64 = loc.router_slot.to_u64()
+                    if is_player_permitted(ids, r, player_id) && idx < N_UPGRADE_SLOTS && ids.upgrade_of(r.upgrades[idx].item_hash) == .Some(.Sync) {
+                        let ud: UpgradeData = read_upgrade_from_mcp1(r.upgrades[idx].mcp1.view_of())
+                        ud.sync_tuning = val
+                        if write_upgrade_to_saved(mut r.upgrades[idx], ud) {
+                            let _ = router_compile(mut r, ids, srv.cfg, srv.world.global_tick)
+                            srv.world.dirty = true
+                        }
+                    }
+                    let _ = srv.world.routers.insert(loc.pos, move r)
+                }
+            }
+            sync_session(mut srv, ids, player_id)
+        },
+        .FilterEdit { session_id, op, idx, text, rule } => {
+            let loc: MFLocator = match srv.sessions.get_view(player_id) {
+                .Some(s) => if s.id == session_id { s.loc } else { return },
+                .None => return,
+            }
+            if loc.is_router_backed() {
+                if !is_player_in_reach(player_id, loc.pos) { close_player_session(mut srv, player_id, true); return }
+                let .Some(r) = srv.world.routers.get_view(loc.pos) else { close_player_session(mut srv, player_id, true); return }
+                if !is_player_permitted(ids, r, player_id) { close_player_session(mut srv, player_id, true); return }
+            }
+            let .Some((fk, fd)) = load_filter_at_loc(srv, ids, player_id, loc) else { return }
+            let changed: bool = false
+            if op == FOP_CLEAR {
+                fd = SmartFilterData.default(fk)
+                changed = true
+            } else if op == FOP_ADD_STR && (fk == .Mod || fk == .Regex || fk == .Tag) {
+                let t: str = text.trim()
+                if !t.is_empty() && t.len() <= MAX_STR_BYTES && fd.strings.len() < MAX_SMART_FILTER_ENTRIES {
+                    let valid: bool = if fk == .Regex { regex_validate(t) } else if fk == .Tag { t.contains(":") } else { true }
+                    let dup: bool = false
+                    let i: u64 = 0u64
+                    while i < fd.strings.len() { if fd.strings[i] == t { dup = true; break }; i += 1u64 }
+                    if valid && !dup { fd.strings.push(move t); changed = true }
+                }
+            } else if op == FOP_REMOVE_IDX {
+                let ui: u64 = idx.to_u64()
+                if fk == .Inspection && ui < fd.rules.len() {
+                    let next: Vec<InspectRule> = Vec.new<InspectRule>()
+                    let i: u64 = 0u64
+                    while i < fd.rules.len() { if i != ui { next.push(fd.rules[i]) }; i += 1u64 }
+                    fd.rules = next; changed = true
+                } else if (fk == .Mod || fk == .Regex || fk == .Tag) && ui < fd.strings.len() {
+                    let next: Vec<str> = Vec.new<str>()
+                    let i: u64 = 0u64
+                    while i < fd.strings.len() { if i != ui { next.push(fd.strings[i].clone()) }; i += 1u64 }
+                    fd.strings = next; changed = true
+                }
+            } else if op == FOP_ADD_RULE && fk == .Inspection {
+                if rule.subject != .None && rule.op != .None && fd.rules.len() < MAX_SMART_FILTER_ENTRIES {
+                    fd.rules.push(rule); changed = true
+                }
+            } else if op == FOP_TOGGLE_MATCH_ALL && fk == .Inspection {
+                fd.match_all = !fd.match_all; changed = true
+            } else if (op == FOP_BULK_MERGE || op == FOP_BULK_LOAD) && fk == .BulkItem && loc.kind == .RouterModuleFilter {
+                if srv.world.routers.get_view(loc.pos) is .Some(r) {
+                    if load_module_at_loc(srv, ids, player_id, loc) is .Some((mk, md)) {
+                        if resolve_effective_item_target(srv.world, ids, srv.cfg, r, mk, md) is .Some(tgt) {
+                            let items: Vec<SavedStack> = snapshot_target_items(srv.world, r.pos, tgt.pos, tgt.face, 256u32)
+                            if op == FOP_BULK_LOAD { fd.bulk = empty_stacks(N_BULK_FILTER_SLOTS) }
+                            let _ = bulk_filter_merge_items(mut fd, items)
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if changed {
+                let _ = save_filter_at_loc(mut srv, mut rc, ids, player_id, loc, fk, fd)
+            }
+            sync_session(mut srv, ids, player_id)
+        },
+        .SlotClick { session_id, zone, slot, action, aux } => {
+            handle_slot_click(mut srv, mut rc, ids, player_id, session_id, zone, slot, action, aux)
+        },
+    }
+}
+
+priv fn handle_slot_click(
+    mut srv: ServerState,
+    mut rc: RegistryCache,
+    ids: IdCache,
+    player_id: u32,
+    session_id: u32,
+    zone: u8,
+    slot: u8,
+    action: u8,
+    aux: u8,
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Net } {
+    let .Some(sess) = srv.sessions.remove(player_id) else { return }
+    if sess.id != session_id {
+        let _ = srv.sessions.insert(player_id, move sess)
+        return
+    }
+    let loc: MFLocator = sess.loc
+    let locked: Option<u16> = loc.locked_player_slot()
+    if loc.is_router_backed() {
+        let ok: bool = is_player_in_reach(player_id, loc.pos) && match srv.world.routers.get_view(loc.pos) {
+            .Some(r) => is_player_permitted(ids, r, player_id),
+            .None => false,
+        }
+        if !ok {
+            if !sess.carried.is_empty() {
+                let car: SavedStack = sess.carried.clone_stack()
+                give_or_drop_to_player(player_id, mut car, .None)
+            }
+            send_s2c_player(player_id, .CloseScreen { session_id: sess.id })
+            return
+        }
+    }
+
+    // Middle-click on an installed module, sync upgrade, or smart filter opens its GUI in-place!
+    if action == CLICK_MIDDLE {
+        let nav_loc: MFLocator = if zone == ZONE_MODULES && loc.kind == .Router && slot.to_u64() < N_MODULE_SLOTS {
+            MFLocator { kind: .RouterModule, pos: loc.pos, hand_slot: 0u16, router_slot: slot, filter_slot: 0u8 }
+        } else if zone == ZONE_UPGRADES && loc.kind == .Router && slot.to_u64() < N_UPGRADE_SLOTS {
+            MFLocator { kind: .RouterSync, pos: loc.pos, hand_slot: 0u16, router_slot: slot, filter_slot: 0u8 }
+        } else if zone == ZONE_FILTER && slot.to_u64() < N_FILTER_SLOTS && loc.kind == .RouterModule {
+            MFLocator { kind: .RouterModuleFilter, pos: loc.pos, hand_slot: 0u16, router_slot: loc.router_slot, filter_slot: slot }
+        } else if zone == ZONE_FILTER && slot.to_u64() < N_FILTER_SLOTS && loc.kind == .HeldModule {
+            MFLocator { kind: .HeldModuleFilter, pos: loc.pos, hand_slot: loc.hand_slot, router_slot: 0u8, filter_slot: slot }
+        } else {
+            MFLocator.none()
+        }
+        if nav_loc.kind != .None {
+            let _ = srv.sessions.insert(player_id, move sess)
+            let _ = open_player_session(mut srv, ids, player_id, nav_loc)
+            return
+        }
+    }
+
+    // Never allow moving/swapping/dropping the currently open held item!
+    if zone == ZONE_PLAYER && locked == .Some(slot.to_u16()) {
+        let _ = srv.sessions.insert(player_id, move sess)
+        return
+    }
+    if action == CLICK_HOTBAR && locked == .Some(aux.to_u16()) {
+        let _ = srv.sessions.insert(player_id, move sess)
+        return
+    }
+
+    let carried: SavedStack = sess.carried.clone_stack()
+    let is_ghost_zone: bool = zone == ZONE_FILTER || zone == ZONE_TEMPLATE || zone == ZONE_BULK || zone == ZONE_SAMPLE
+    let act: u8 = if action == CLICK_GATHER && (carried.is_empty() || is_ghost_zone || zone != ZONE_PLAYER) {
+        CLICK_LEFT
+    } else if action == CLICK_GATHER && zone == ZONE_PLAYER && slot < 36u8 {
+        // Only gather on double-click of an empty player slot; otherwise treat as a rapid normal left-click!
+        if marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(player_id, slot.to_u16())) {
+            CLICK_GATHER
+        } else {
+            CLICK_LEFT
+        }
+    } else {
+        action
+    }
+
+    if act == CLICK_GATHER && !carried.is_empty() {
+        let ms: i32 = query_max_stack(carried.item_hash, carried.meta_id)
+        let s: u16 = 0u16
+        while s < 36u16 && carried.count < ms {
+            if locked != .Some(s) {
+                let ps: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, s))
+                if !ps.is_empty() && saved_same_item_and_meta(ps, carried) {
+                    let take: i32 = if ps.count < ms - carried.count { ps.count } else { ms - carried.count }
+                    let next_ps: SavedStack = ps.with_count(ps.count - take)
+                    if write_player_slot(player_id, s, mut next_ps) { carried.count += take }
+                }
+            }
+            s += 1u16
+        }
+    } else if zone == ZONE_PLAYER && slot < 36u8 {
+        let ps_idx: u16 = slot.to_u16()
+        let ps: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, ps_idx))
+        if act == CLICK_LEFT || act == CLICK_RIGHT {
+            let ms: i32 = if !carried.is_empty() { query_max_stack(carried.item_hash, carried.meta_id) } else { 99i32 }
+            if apply_real_slot_click(mut ps, mut carried, act, ms, ms, true) {
+                let _ = write_player_slot(player_id, ps_idx, mut ps)
+            }
+        } else if act == CLICK_HOTBAR && aux < 9u8 && aux.to_u16() != ps_idx {
+            let hs: SavedStack = saved_from_live(marrow.WorldRead.player_slot_get(player_id, aux.to_u16()))
+            let _ = write_player_slot(player_id, ps_idx, mut hs)
+            let _ = write_player_slot(player_id, aux.to_u16(), mut ps)
+        } else if act == CLICK_DROP && !ps.is_empty() {
+            let dn: i32 = if aux != 0u8 { ps.count } else { 1i32 }
+            let ds: SavedStack = ps.with_count(dn)
+            let rem: SavedStack = ps.with_count(ps.count - dn)
+            if write_player_slot(player_id, ps_idx, mut rem) {
+                let pp: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+                let _ = marrow.WorldWrite.drop_item_ex(marrow.WorldRead.player_dim(player_id),
+                    marrow.Vec3d { x: pp.x, y: pp.y + 1.0f64, z: pp.z },
+                    marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }, saved_to_live(mut ds), 40i32)
+            }
+        } else if act == CLICK_SHIFT && !ps.is_empty() {
+            if loc.kind == .Router {
+                if srv.world.routers.remove(loc.pos) is .Some(r) {
+                    let changed: bool = false
+                    if ids.module_of(ps.item_hash).is_some() {
+                        // Modules go 1 per slot into the first empty module slot.
+                        let mi: u64 = 0u64
+                        while mi < N_MODULE_SLOTS && !ps.is_empty() {
+                            if r.modules[mi].is_empty() {
+                                r.modules[mi] = ps.with_count(1i32)
+                                ps = ps.with_count(ps.count - 1i32)
+                                changed = true
+                                break
+                            }
+                            mi += 1u64
+                        }
+                    } else if ids.upgrade_of(ps.item_hash).is_some() {
+                        let ui: u64 = 0u64
+                        while ui < N_UPGRADE_SLOTS && !ps.is_empty() {
+                            let (ok, cap): (bool, i32) = can_place_upgrade_in_router(r, ids, ui, ps)
+                            if ok && (r.upgrades[ui].is_empty() || saved_same_item_and_meta(r.upgrades[ui], ps)) {
+                                let cur_c: i32 = if r.upgrades[ui].is_empty() { 0i32 } else { r.upgrades[ui].count }
+                                let put: i32 = clamp_i32(ps.count, 0i32, cap - cur_c)
+                                if put > 0i32 {
+                                    r.upgrades[ui] = ps.with_count(cur_c + put)
+                                    ps = ps.with_count(ps.count - put)
+                                    changed = true
+                                }
+                            }
+                            ui += 1u64
+                        }
+                    }
+                    if !ps.is_empty() && !changed {
+                        let ms: i32 = query_max_stack(ps.item_hash, ps.meta_id)
+                        let ins: i32 = router_buffer_insert(mut r, ps, ms, false)
+                        if ins > 0i32 { ps = ps.with_count(ps.count - ins); changed = true }
+                    }
+                    if changed {
+                        let _ = write_player_slot(player_id, ps_idx, mut ps)
+                        let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, srv.cfg, srv.world.global_tick)
+                        if st_ch { router_sync_blockstate(mut rc, r) }
+                        if camo_ch {
+                            let me: Vec<MimicEntry> = Vec.new<MimicEntry>()
+                            me.push(MimicEntry { pos: r.pos, state_name: r.camo_state.clone(), is_router: true })
+                            broadcast_mimics(me, false)
+                        }
+                        router_sync_comparator(mut r)
+                        srv.world.dirty = true
+                    }
+                    let _ = srv.world.routers.insert(loc.pos, move r)
+                }
+            } else if loc.kind == .HeldModule || loc.kind == .RouterModule {
+                if load_module_at_loc(srv, ids, player_id, loc) is .Some((mk, md)) {
+                    let changed: bool = false
+                    // Prevent augment-duping into a stacked held module (require count == 1).
+                    let held_ok: bool = loc.kind == .RouterModule || marrow.WorldRead.player_slot_get(player_id, loc.hand_slot).amount == 1i64
+                    if held_ok && ids.augment_of(ps.item_hash).is_some() {
+                        let ai: u64 = 0u64
+                        while ai < N_AUGMENT_SLOTS && !ps.is_empty() {
+                            let (ok, cap): (bool, i32) = can_place_augment_in_module(md, ids, srv.cfg, mk, ai, ps)
+                            if ok && (md.augments[ai].is_empty() || saved_same_item_and_meta(md.augments[ai], ps)) {
+                                let cur_c: i32 = if md.augments[ai].is_empty() { 0i32 } else { md.augments[ai].count }
+                                let put: i32 = clamp_i32(ps.count, 0i32, cap - cur_c)
+                                if put > 0i32 {
+                                    md.augments[ai] = ps.with_count(cur_c + put)
+                                    ps = ps.with_count(ps.count - put)
+                                    changed = true
+                                }
+                            }
+                            ai += 1u64
+                        }
+                        if changed { let _ = write_player_slot(player_id, ps_idx, mut ps) }
+                    } else {
+                        // Ghost-copy into first empty filter slot (or template slot for Extruder Mk2).
+                        let fi: u64 = 0u64
+                        while fi < N_FILTER_SLOTS {
+                            if md.filter[fi].is_empty() {
+                                md.filter[fi] = ps.with_count(1i32)
+                                changed = true
+                                break
+                            } else if saved_same_item_and_meta(md.filter[fi], ps) {
+                                break
+                            }
+                            fi += 1u64
+                        }
+                    }
+                    if changed { let _ = save_module_at_loc(mut srv, mut rc, ids, player_id, loc, mk, md) }
+                }
+            } else if load_filter_at_loc(srv, ids, player_id, loc) is .Some((fk, fd)) {
+                if fk == .BulkItem {
+                    let one: Vec<SavedStack> = Vec.new<SavedStack>()
+                    one.push(ps.with_count(1i32))
+                    if bulk_filter_merge_items(mut fd, one) > 0i32 {
+                        let _ = save_filter_at_loc(mut srv, mut rc, ids, player_id, loc, fk, fd)
+                    }
+                } else if fk == .Mod {
+                    let full: str = rc.item_id(ids, ps.item_hash)
+                    if !full.is_empty() && fd.strings.len() < MAX_SMART_FILTER_ENTRIES {
+                        let ns: str = id_namespace(full)
+                        let dup: bool = false
+                        let i: u64 = 0u64
+                        while i < fd.strings.len() { if fd.strings[i] == ns { dup = true; break }; i += 1u64 }
+                        if !dup { fd.strings.push(move ns); let _ = save_filter_at_loc(mut srv, mut rc, ids, player_id, loc, fk, fd) }
+                    }
+                } else if fk == .Tag {
+                    sess.sample = ps.with_count(1i32)
+                }
+            }
+        }
+    } else if loc.kind == .Router && (zone == ZONE_BUFFER || zone == ZONE_MODULES || zone == ZONE_UPGRADES) {
+        if srv.world.routers.remove(loc.pos) is .Some(r) {
+            let changed: bool = false
+            let recompile: bool = false
+            let si: u64 = slot.to_u64()
+            if zone == ZONE_BUFFER && si == 0u64 {
+                if act == CLICK_SHIFT {
+                    changed = shift_insert_into_player(player_id, mut r.buffer, locked)
+                } else {
+                    let ms: i32 = if !carried.is_empty() { query_max_stack(carried.item_hash, carried.meta_id) } else { 99i32 }
+                    changed = apply_real_slot_click(mut r.buffer, mut carried, act, ms, ms, true)
+                }
+            } else if zone == ZONE_MODULES && si < N_MODULE_SLOTS {
+                if act == CLICK_SHIFT {
+                    changed = shift_insert_into_player(player_id, mut r.modules[si], locked)
+                } else {
+                    let ok: bool = carried.is_empty() || ids.module_of(carried.item_hash).is_some()
+                    changed = apply_real_slot_click(mut r.modules[si], mut carried, act, 1i32, 64i32, ok)
+                }
+                recompile = changed
+            } else if zone == ZONE_UPGRADES && si < N_UPGRADE_SLOTS {
+                if act == CLICK_SHIFT {
+                    changed = shift_insert_into_player(player_id, mut r.upgrades[si], locked)
+                } else {
+                    let (ok, cap): (bool, i32) = if carried.is_empty() { (true, 64i32) } else { can_place_upgrade_in_router(r, ids, si, carried) }
+                    changed = apply_real_slot_click(mut r.upgrades[si], mut carried, act, cap, 64i32, ok)
+                }
+                recompile = changed
+            }
+            if changed {
+                r.rev += 1u64
+                if recompile {
+                    let (camo_ch, st_ch): (bool, bool) = router_compile(mut r, ids, srv.cfg, srv.world.global_tick)
+                    if st_ch { router_sync_blockstate(mut rc, r) }
+                    if camo_ch {
+                        let me: Vec<MimicEntry> = Vec.new<MimicEntry>()
+                        me.push(MimicEntry { pos: r.pos, state_name: r.camo_state.clone(), is_router: true })
+                        broadcast_mimics(me, false)
+                    }
+                }
+                router_sync_comparator(mut r)
+                srv.world.dirty = true
+            }
+            let _ = srv.world.routers.insert(loc.pos, move r)
+        }
+    } else if (loc.kind == .HeldModule || loc.kind == .RouterModule)
+        && (zone == ZONE_FILTER || zone == ZONE_AUGMENTS || zone == ZONE_TEMPLATE) {
+        if load_module_at_loc(srv, ids, player_id, loc) is .Some((mk, md)) {
+            let si: u64 = slot.to_u64()
+            let changed: bool = false
+            if zone == ZONE_FILTER && si < N_FILTER_SLOTS {
+                let ok: bool = carried.is_empty() || !module_is_fluid(mk)
+                    || ids.filter_of(carried.item_hash).is_some()
+                    || inspect_item_fluid(ids, carried.with_count(1i32)).is_some()
+                if ok { changed = apply_ghost_slot_click(mut md.filter[si], carried, act, false, 1i32) }
+            } else if zone == ZONE_TEMPLATE && mk == .Extruder2 && si < N_TEMPLATE_SLOTS {
+                let ok: bool = if carried.is_empty() {
+                    true
+                } else {
+                    match marrow.WorldRead.item_to_block(carried.item_hash) {
+                        .Some(bsid) => is_state_ok_for_camo(ids, bsid),
+                        .None => true, // non-block spacer!
+                    }
+                }
+                if ok {
+                    let ms: i32 = if !carried.is_empty() { query_max_stack(carried.item_hash, carried.meta_id) } else { 64i32 }
+                    changed = apply_ghost_slot_click(mut md.template[si], carried, act, true, ms)
+                }
+            } else if zone == ZONE_AUGMENTS && si < N_AUGMENT_SLOTS {
+                // Anti-dupe: refuse editing real augment slots on a stacked (count > 1) held module!
+                let held_ok: bool = loc.kind == .RouterModule || marrow.WorldRead.player_slot_get(player_id, loc.hand_slot).amount == 1i64
+                if held_ok {
+                    if act == CLICK_SHIFT {
+                        changed = shift_insert_into_player(player_id, mut md.augments[si], locked)
+                    } else {
+                        let (ok, cap): (bool, i32) = if carried.is_empty() { (true, 64i32) } else { can_place_augment_in_module(md, ids, srv.cfg, mk, si, carried) }
+                        changed = apply_real_slot_click(mut md.augments[si], mut carried, act, cap, 64i32, ok)
+                    }
+                }
+            }
+            if changed { let _ = save_module_at_loc(mut srv, mut rc, ids, player_id, loc, mk, md) }
+        }
+    } else if zone == ZONE_BULK && slot.to_u64() < N_BULK_FILTER_SLOTS {
+        if load_filter_at_loc(srv, ids, player_id, loc) is .Some((fk, fd)) {
+            if fk == .BulkItem && apply_ghost_slot_click(mut fd.bulk[slot.to_u64()], carried, act, false, 1i32) {
+                let _ = save_filter_at_loc(mut srv, mut rc, ids, player_id, loc, fk, fd)
+            }
+        }
+    } else if zone == ZONE_SAMPLE && slot == 0u8 {
+        if load_filter_at_loc(srv, ids, player_id, loc) is .Some((fk, fd)) {
+            if fk == .Mod && !carried.is_empty() {
+                let full: str = rc.item_id(ids, carried.item_hash)
+                if !full.is_empty() && fd.strings.len() < MAX_SMART_FILTER_ENTRIES {
+                    let ns: str = id_namespace(full)
+                    let dup: bool = false
+                    let i: u64 = 0u64
+                    while i < fd.strings.len() { if fd.strings[i] == ns { dup = true; break }; i += 1u64 }
+                    if !dup { fd.strings.push(move ns); let _ = save_filter_at_loc(mut srv, mut rc, ids, player_id, loc, fk, fd) }
+                }
+            } else if fk == .Tag {
+                let _ = apply_ghost_slot_click(mut sess.sample, carried, act, false, 1i32)
+            }
+        }
+    }
+
+    sess.carried = carried
+    let _ = srv.sessions.insert(player_id, move sess)
+    sync_session(mut srv, ids, player_id)
+}
+
+/// Pushes live updates to players watching a router whose `rev` changed, and closes stale/out-of-reach sessions.
+pub fn tick_gui_sessions(mut srv: ServerState, ids: IdCache) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if srv.sessions.is_empty() { return }
+    let keys: [u32] = srv.sessions.keys_view()
+    let pids: Vec<u32> = Vec.with_capacity<u32>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() { pids.push(keys[i]); i += 1u64 }
+    let j: u64 = 0u64
+    while j < pids.len() {
+        let pid: u32 = pids[j]
+        let need_sync: bool = false
+        let need_close: bool = !is_player_alive_active(pid)
+        if !need_close {
+            if srv.sessions.get_view(pid) is .Some(s) {
+                if s.loc.is_router_backed() {
+                    if !is_player_in_reach(pid, s.loc.pos) {
+                        need_close = true
+                    } else if srv.world.routers.get_view(s.loc.pos) is .Some(r) {
+                        if !is_player_permitted(ids, r, pid) {
+                            need_close = true
+                        } else if r.rev != s.last_router_rev {
+                            need_sync = true
+                        }
+                    } else {
+                        need_close = true
+                    }
+                }
+            }
+        }
+        if need_close {
+            close_player_session(mut srv, pid, true)
+        } else if need_sync {
+            sync_session(mut srv, ids, pid)
+        }
+        j += 1u64
+    }
+}

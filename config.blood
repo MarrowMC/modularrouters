@@ -1,0 +1,451 @@
+namespace modularrouters
+
+// All upstream CommonConfig and ClientConfig options (defaults & ranges matched
+// to desht/ModularRouters MC26.4-master), persistence via `marrow.Save`, S2C
+// serialization, and a clean-room bounded wildcard matcher for `dimensionBlacklist`.
+
+/// Maximum entries allowed in `dimensionBlacklist`.
+pub const MAX_DIM_BLACKLIST: u64 = 64u64
+/// Maximum byte length of one `dimensionBlacklist` pattern.
+pub const MAX_DIM_PATTERN_BYTES: u64 = 128u64
+
+/// Complete Modular Routers configuration (common + client).
+pub struct MrConfig {
+    // --- Module ranges ---
+    /// Sender Mk1 base range (default 8).
+    pub sender1_base: i32
+    /// Sender Mk1 max range (default 16).
+    pub sender1_max: i32
+    /// Sender Mk2 / Distributor base range (default 24).
+    pub sender2_base: i32
+    /// Sender Mk2 / Distributor max range (default 48).
+    pub sender2_max: i32
+    /// Vacuum base range (default 6).
+    pub vacuum_base: i32
+    /// Vacuum max range (default 12).
+    pub vacuum_max: i32
+    /// Extruder Mk1 base range (default 16).
+    pub extruder1_base: i32
+    /// Extruder Mk1 max range (default 32).
+    pub extruder1_max: i32
+    /// Extruder Mk2 base range (default 32).
+    pub extruder2_base: i32
+    /// Extruder Mk2 max range (default 64).
+    pub extruder2_max: i32
+    /// Puller Mk2 base range (default 12).
+    pub puller2_base: i32
+    /// Puller Mk2 max range (default 24).
+    pub puller2_max: i32
+    /// Fluid Mk2 base range (default 12).
+    pub fluid2_base: i32
+    /// Fluid Mk2 max range (default 24).
+    pub fluid2_max: i32
+
+    // --- Module toggles ---
+    /// Show Sender / Distributor beam effects.
+    pub sender_particles: bool
+    /// Show Puller Mk2 / Distributor pull beam effects.
+    pub puller_particles: bool
+    /// Show Placer block-place particles.
+    pub placer_particles: bool
+    /// Show Breaker block-break particles.
+    pub breaker_particles: bool
+    /// Show Vacuum cloud particles.
+    pub vacuum_particles: bool
+    /// Show Flinger smoke particles and thud sound.
+    pub flinger_effects: bool
+    /// Play Extruder place/break sounds.
+    pub extruder_sound: bool
+    /// Push entities when Extruder extends.
+    pub extruder_push_entities: bool
+    /// Enforce stored pickaxe harvest tier in Breaker / Extruder Mk1.
+    pub breaker_harvest_limit: bool
+    /// Comma-separated wildcard dimension IDs blocked for Player Module and Sender Mk3.
+    pub dim_blacklist: Vec<str>
+
+    // --- Router settings ---
+    /// Base ticks between router executions (default 20).
+    pub base_tick_rate: i32
+    /// Ticks subtracted per Speed Upgrade (default 2).
+    pub ticks_per_upgrade: i32
+    /// Hard minimum tick rate (default 2).
+    pub hard_min_tick_rate: i32
+    /// Idle ticks before Eco Mode drops to `low_power_tick_rate` (default 100).
+    pub eco_timeout: i32
+    /// Tick rate while Eco Mode is sleeping (default 100).
+    pub low_power_tick_rate: i32
+    /// Base fluid transfer rate in mB/t (default 50).
+    pub fluid_base_rate: i32
+    /// Max fluid transfer rate in mB/t (default 400).
+    pub fluid_max_rate: i32
+    /// Extra mB/t per Fluid Upgrade (default 10).
+    pub mb_per_fluid_upgrade: i32
+    /// FE buffer capacity per Energy Upgrade (default 50,000).
+    pub fe_per_energy_upgrade: i32
+    /// FE/t transfer rate per Energy Upgrade (default 1,000).
+    pub fe_xfer_per_energy_upgrade: i32
+    /// Whether Breaker / Extruder Mk1 drop XP orbs (default true).
+    pub block_break_xp_drops: bool
+
+    // --- Energy costs (FE per execution, indexed by `module_to_u8`) ---
+    /// Per-module FE cost (all 0 by default; Creative is always 0).
+    pub energy_costs: [i32; 22]
+    /// Activator Module FE cost when in `ATTACK_ENTITY` mode (default 150).
+    pub activator_attack_cost: i32
+
+    // --- Sound ---
+    /// Volume of UI/binding success & error bleeps (`0.0..=2.0`, default `0.5`).
+    pub bleep_volume: f32
+
+    // --- Client settings ---
+    /// Always show module settings in tooltips without holding Shift (default true).
+    pub always_show_settings: bool
+    /// Tint module GUI panel with the module's color (default true).
+    pub module_gui_tint: bool
+    /// Render spinning 3D flying items along item beams (default true).
+    pub render_flying_items: bool
+    /// Highlight nearby camouflaged routers when holding a router/module/upgrade (default true).
+    pub held_shows_camo: bool
+}
+
+/// Returns default `MrConfig` matching upstream `CommonConfig` and `ClientConfig`.
+pub fn MrConfig.default() -> MrConfig {
+    MrConfig {
+        sender1_base: 8i32,
+        sender1_max: 16i32,
+        sender2_base: 24i32,
+        sender2_max: 48i32,
+        vacuum_base: 6i32,
+        vacuum_max: 12i32,
+        extruder1_base: 16i32,
+        extruder1_max: 32i32,
+        extruder2_base: 32i32,
+        extruder2_max: 64i32,
+        puller2_base: 12i32,
+        puller2_max: 24i32,
+        fluid2_base: 12i32,
+        fluid2_max: 24i32,
+        sender_particles: true,
+        puller_particles: true,
+        placer_particles: true,
+        breaker_particles: true,
+        vacuum_particles: true,
+        flinger_effects: true,
+        extruder_sound: true,
+        extruder_push_entities: true,
+        breaker_harvest_limit: true,
+        dim_blacklist: Vec.new<str>(),
+        base_tick_rate: 20i32,
+        ticks_per_upgrade: 2i32,
+        hard_min_tick_rate: 2i32,
+        eco_timeout: 100i32,
+        low_power_tick_rate: 100i32,
+        fluid_base_rate: 50i32,
+        fluid_max_rate: 400i32,
+        mb_per_fluid_upgrade: 10i32,
+        fe_per_energy_upgrade: 50_000i32,
+        fe_xfer_per_energy_upgrade: 1_000i32,
+        block_break_xp_drops: true,
+        energy_costs: [0i32; 22],
+        activator_attack_cost: 150i32,
+        bleep_volume: 0.5f32,
+        always_show_settings: true,
+        module_gui_tint: true,
+        render_flying_items: true,
+        held_shows_camo: true,
+    }
+}
+
+/// Deep-clones an `MrConfig`.
+pub fn MrConfig.clone_cfg(c: MrConfig) -> MrConfig {
+    let bl: Vec<str> = Vec.with_capacity<str>(c.dim_blacklist.len())
+    let i: u64 = 0u64
+    while i < c.dim_blacklist.len() {
+        bl.push(c.dim_blacklist[i].clone())
+        i += 1u64
+    }
+    MrConfig {
+        sender1_base: c.sender1_base, sender1_max: c.sender1_max,
+        sender2_base: c.sender2_base, sender2_max: c.sender2_max,
+        vacuum_base: c.vacuum_base, vacuum_max: c.vacuum_max,
+        extruder1_base: c.extruder1_base, extruder1_max: c.extruder1_max,
+        extruder2_base: c.extruder2_base, extruder2_max: c.extruder2_max,
+        puller2_base: c.puller2_base, puller2_max: c.puller2_max,
+        fluid2_base: c.fluid2_base, fluid2_max: c.fluid2_max,
+        sender_particles: c.sender_particles, puller_particles: c.puller_particles,
+        placer_particles: c.placer_particles, breaker_particles: c.breaker_particles,
+        vacuum_particles: c.vacuum_particles, flinger_effects: c.flinger_effects,
+        extruder_sound: c.extruder_sound, extruder_push_entities: c.extruder_push_entities,
+        breaker_harvest_limit: c.breaker_harvest_limit,
+        dim_blacklist: move bl,
+        base_tick_rate: c.base_tick_rate, ticks_per_upgrade: c.ticks_per_upgrade,
+        hard_min_tick_rate: c.hard_min_tick_rate, eco_timeout: c.eco_timeout,
+        low_power_tick_rate: c.low_power_tick_rate,
+        fluid_base_rate: c.fluid_base_rate, fluid_max_rate: c.fluid_max_rate,
+        mb_per_fluid_upgrade: c.mb_per_fluid_upgrade,
+        fe_per_energy_upgrade: c.fe_per_energy_upgrade,
+        fe_xfer_per_energy_upgrade: c.fe_xfer_per_energy_upgrade,
+        block_break_xp_drops: c.block_break_xp_drops,
+        energy_costs: c.energy_costs,
+        activator_attack_cost: c.activator_attack_cost,
+        bleep_volume: c.bleep_volume,
+        always_show_settings: c.always_show_settings,
+        module_gui_tint: c.module_gui_tint,
+        render_flying_items: c.render_flying_items,
+        held_shows_camo: c.held_shows_camo,
+    }
+}
+
+/// Returns `(base_range, hard_max_range)` for `mk` from `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn MrConfig.module_range(c: MrConfig, mk: ModuleKind) -> (i32, i32) {
+    match mk {
+        .Activator => (5i32, 10i32),
+        .EnergyDistributor => (8i32, 48i32),
+        .Sender1 => (c.sender1_base, c.sender1_max),
+        .Sender2 | .Distributor => (c.sender2_base, c.sender2_max),
+        .Vacuum => (c.vacuum_base, c.vacuum_max),
+        .Extruder1 => (c.extruder1_base, c.extruder1_max),
+        .Extruder2 => (c.extruder2_base, c.extruder2_max),
+        .Puller2 => (c.puller2_base, c.puller2_max),
+        .Fluid2 => (c.fluid2_base, c.fluid2_max),
+        _ => (0i32, 0i32),
+    }
+}
+
+/// Returns the configured FE cost for `mk` (and `act_attack` for Activator attack mode).
+@budget(max_heap_allocs: 0)
+pub fn MrConfig.module_energy_cost(c: MrConfig, mk: ModuleKind, act_attack: bool) -> i32 {
+    if mk == .Creative { return 0i32 }
+    if mk == .Activator && act_attack { return c.activator_attack_cost }
+    c.energy_costs[module_to_u8(mk).to_u64()]
+}
+
+/// Clean-room, zero-allocation, linear-time two-pointer glob matcher supporting `*` and `?`.
+@budget(max_heap_allocs: 0)
+pub fn wildcard_match(pattern: str, text: str) -> bool {
+    let pn: u64 = pattern.len()
+    let tn: u64 = text.len()
+    if pn > MAX_DIM_PATTERN_BYTES || tn > 512u64 { return false }
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0u64
+    while ti < tn {
+        if pi < pn && (pattern.byte(pi) == '?' || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pn && pattern.byte(pi) == '*' {
+            star_pi = pi
+            star_ti = ti
+            pi += 1u64
+        } else if star_pi != std.u64.MAX {
+            pi = star_pi + 1u64
+            star_ti += 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == '*' {
+        pi += 1u64
+    }
+    pi == pn
+}
+
+/// Returns `true` when `dim_id` (`"ns:path"`) matches any pattern in `cfg.dim_blacklist`.
+@budget(max_heap_allocs: 0)
+pub fn MrConfig.is_dim_blacklisted(c: MrConfig, dim_id: str) -> bool {
+    if dim_id.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < c.dim_blacklist.len() {
+        if wildcard_match(c.dim_blacklist[i], dim_id) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses a signed integer string clamped to `[lo, hi]`, returning `fallback` on error.
+pub fn parse_i32_clamped(s: str, fallback: i32, lo: i32, hi: i32) -> i32 {
+    let t: str = s.trim()
+    if t.is_empty() { return fallback }
+    let neg: bool = t.byte(0u64) == '-'
+    let start: u64 = if neg || t.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if start >= t.len() { return fallback }
+    let acc: i64 = 0i64
+    let i: u64 = start
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b < '0' || b > '9' { return fallback }
+        acc = acc * 10i64 + (b - '0').to_i64()
+        if acc > 2_147_483_647i64 { acc = 2_147_483_647i64 }
+        i += 1u64
+    }
+    let signed: i64 = if neg { -acc } else { acc }
+    clamp_i64(signed, lo.to_i64(), hi.to_i64()).to_i32()
+}
+
+/// Parses a finite `f32` string clamped to `[lo, hi]`, returning `fallback` on error.
+pub fn parse_f32_clamped(s: str, fallback: f32, lo: f32, hi: f32) -> f32 {
+    let t: str = s.trim()
+    if t.is_empty() { return fallback }
+    let v: f64 = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return fallback }
+    clamp_f32_finite(v.to_f32(), lo, hi, fallback)
+}
+
+priv fn cfg_i32(key: str, def: i32, lo: i32, hi: i32) -> i32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "${def}")
+    parse_i32_clamped(raw, def, lo, hi)
+}
+
+priv fn cfg_bool(key: str, def: bool) -> bool needs { marrow.Save } {
+    let fb: str = if def { "true" } else { "false" }
+    let raw: str = marrow.Save.cfg_get(key, fb).trim()
+    if raw == "true" || raw == "1" { true } else if raw == "false" || raw == "0" { false } else { def }
+}
+
+priv fn set_i32(key: str, v: i32) needs { marrow.Save } {
+    marrow.Save.cfg_set(key, "${v}")
+}
+
+priv fn set_bool(key: str, v: bool) needs { marrow.Save } {
+    marrow.Save.cfg_set(key, if v { "true" } else { "false" })
+}
+
+/// Loads `MrConfig` from `marrow.Save` with upstream defaults and range clamping.
+pub fn load_config() -> MrConfig needs { marrow.Save } {
+    let c: MrConfig = MrConfig.default()
+    let mx: i32 = 1_000_000i32
+    c.sender1_base = cfg_i32("modularrouters.module.sender1BaseRange", 8i32, 1i32, 256i32)
+    c.sender1_max = cfg_i32("modularrouters.module.sender1MaxRange", 16i32, c.sender1_base, 256i32)
+    c.sender2_base = cfg_i32("modularrouters.module.sender2BaseRange", 24i32, 1i32, 256i32)
+    c.sender2_max = cfg_i32("modularrouters.module.sender2MaxRange", 48i32, c.sender2_base, 256i32)
+    c.vacuum_base = cfg_i32("modularrouters.module.vacuumBaseRange", 6i32, 1i32, 64i32)
+    c.vacuum_max = cfg_i32("modularrouters.module.vacuumMaxRange", 12i32, c.vacuum_base, 64i32)
+    c.extruder1_base = cfg_i32("modularrouters.module.extruder1BaseRange", 16i32, 1i32, 128i32)
+    c.extruder1_max = cfg_i32("modularrouters.module.extruder1MaxRange", 32i32, c.extruder1_base, 128i32)
+    c.extruder2_base = cfg_i32("modularrouters.module.extruder2BaseRange", 32i32, 1i32, 128i32)
+    c.extruder2_max = cfg_i32("modularrouters.module.extruder2MaxRange", 64i32, c.extruder2_base, 128i32)
+    c.puller2_base = cfg_i32("modularrouters.module.puller2BaseRange", 12i32, 1i32, 256i32)
+    c.puller2_max = cfg_i32("modularrouters.module.puller2MaxRange", 24i32, c.puller2_base, 256i32)
+    c.fluid2_base = cfg_i32("modularrouters.module.fluid2BaseRange", 12i32, 1i32, 256i32)
+    c.fluid2_max = cfg_i32("modularrouters.module.fluid2MaxRange", 24i32, c.fluid2_base, 256i32)
+
+    c.sender_particles = cfg_bool("modularrouters.module.senderParticles", true)
+    c.puller_particles = cfg_bool("modularrouters.module.pullerParticles", true)
+    c.placer_particles = cfg_bool("modularrouters.module.placerParticles", true)
+    c.breaker_particles = cfg_bool("modularrouters.module.breakerParticles", true)
+    c.vacuum_particles = cfg_bool("modularrouters.module.vacuumParticles", true)
+    c.flinger_effects = cfg_bool("modularrouters.module.flingerEffects", true)
+    c.extruder_sound = cfg_bool("modularrouters.module.extruderSound", true)
+    c.extruder_push_entities = cfg_bool("modularrouters.module.extruderPushEntities", true)
+    c.breaker_harvest_limit = cfg_bool("modularrouters.module.breakerHarvestLevelLimit", true)
+
+    let bl_raw: str = marrow.Save.cfg_get("modularrouters.module.dimensionBlacklist", "")
+    if !bl_raw.trim().is_empty() {
+        let parts: Vec<str> = bl_raw.split(",")
+        let i: u64 = 0u64
+        while i < parts.len() && c.dim_blacklist.len() < MAX_DIM_BLACKLIST {
+            let p: str = parts[i].trim()
+            if !p.is_empty() && p.len() <= MAX_DIM_PATTERN_BYTES {
+                c.dim_blacklist.push(move p)
+            }
+            i += 1u64
+        }
+    }
+
+    c.base_tick_rate = cfg_i32("modularrouters.router.baseTickRate", 20i32, 1i32, 1200i32)
+    c.ticks_per_upgrade = cfg_i32("modularrouters.router.ticksPerUpgrade", 2i32, 1i32, 1200i32)
+    c.hard_min_tick_rate = cfg_i32("modularrouters.router.hardMinTickRate", 2i32, 1i32, c.base_tick_rate)
+    c.eco_timeout = cfg_i32("modularrouters.router.ecoTimeout", 100i32, 1i32, 72_000i32)
+    c.low_power_tick_rate = cfg_i32("modularrouters.router.lowPowerTickRate", 100i32, 1i32, 72_000i32)
+    c.fluid_base_rate = cfg_i32("modularrouters.router.fluidBaseTransferRate", 50i32, 1i32, mx)
+    c.fluid_max_rate = cfg_i32("modularrouters.router.fluidMaxTransferRate", 400i32, c.fluid_base_rate, mx)
+    c.mb_per_fluid_upgrade = cfg_i32("modularrouters.router.mBperFluidUpgrade", 10i32, 1i32, mx)
+    c.fe_per_energy_upgrade = cfg_i32("modularrouters.router.fePerEnergyUpgrade", 50_000i32, 1i32, 10_000_000i32)
+    c.fe_xfer_per_energy_upgrade = cfg_i32("modularrouters.router.feXferPerEnergyUpgrade", 1_000i32, 1i32, 10_000_000i32)
+    c.block_break_xp_drops = cfg_bool("modularrouters.router.blockBreakXPDrops", true)
+
+    let mi: u64 = 0u64
+    while mi < 22u64 {
+        if module_from_u8(mi.to_u8()) is .Some(mk) {
+            if mk != .Creative {
+                let k: str = "modularrouters.energy.${module_path(mk)}"
+                c.energy_costs[mi] = cfg_i32(k, 0i32, 0i32, 10_000_000i32)
+            }
+        }
+        mi += 1u64
+    }
+    c.activator_attack_cost = cfg_i32("modularrouters.energy.activator_module_attack", 150i32, 0i32, 10_000_000i32)
+
+    let bv: str = marrow.Save.cfg_get("modularrouters.sound.bleepVolume", "0.5")
+    c.bleep_volume = parse_f32_clamped(bv, 0.5f32, 0.0f32, 2.0f32)
+
+    c.always_show_settings = cfg_bool("modularrouters.client.alwaysShowSettings", true)
+    c.module_gui_tint = cfg_bool("modularrouters.client.moduleGuiBackgroundTint", true)
+    c.render_flying_items = cfg_bool("modularrouters.client.renderFlyingItems", true)
+    c.held_shows_camo = cfg_bool("modularrouters.client.heldRouterShowsCamoRouters", true)
+    c
+}
+
+/// Saves client-only config fields via `marrow.Save`.
+pub fn save_client_config(c: MrConfig) needs { marrow.Save } {
+    set_bool("modularrouters.client.alwaysShowSettings", c.always_show_settings)
+    set_bool("modularrouters.client.moduleGuiBackgroundTint", c.module_gui_tint)
+    set_bool("modularrouters.client.renderFlyingItems", c.render_flying_items)
+    set_bool("modularrouters.client.heldRouterShowsCamoRouters", c.held_shows_camo)
+}
+
+/// Saves common (server) config fields via `marrow.Save`.
+pub fn save_common_config(c: MrConfig) needs { marrow.Save } {
+    set_i32("modularrouters.module.sender1BaseRange", c.sender1_base)
+    set_i32("modularrouters.module.sender1MaxRange", c.sender1_max)
+    set_i32("modularrouters.module.sender2BaseRange", c.sender2_base)
+    set_i32("modularrouters.module.sender2MaxRange", c.sender2_max)
+    set_i32("modularrouters.module.vacuumBaseRange", c.vacuum_base)
+    set_i32("modularrouters.module.vacuumMaxRange", c.vacuum_max)
+    set_i32("modularrouters.module.extruder1BaseRange", c.extruder1_base)
+    set_i32("modularrouters.module.extruder1MaxRange", c.extruder1_max)
+    set_i32("modularrouters.module.extruder2BaseRange", c.extruder2_base)
+    set_i32("modularrouters.module.extruder2MaxRange", c.extruder2_max)
+    set_i32("modularrouters.module.puller2BaseRange", c.puller2_base)
+    set_i32("modularrouters.module.puller2MaxRange", c.puller2_max)
+    set_i32("modularrouters.module.fluid2BaseRange", c.fluid2_base)
+    set_i32("modularrouters.module.fluid2MaxRange", c.fluid2_max)
+    set_bool("modularrouters.module.senderParticles", c.sender_particles)
+    set_bool("modularrouters.module.pullerParticles", c.puller_particles)
+    set_bool("modularrouters.module.placerParticles", c.placer_particles)
+    set_bool("modularrouters.module.breakerParticles", c.breaker_particles)
+    set_bool("modularrouters.module.vacuumParticles", c.vacuum_particles)
+    set_bool("modularrouters.module.flingerEffects", c.flinger_effects)
+    set_bool("modularrouters.module.extruderSound", c.extruder_sound)
+    set_bool("modularrouters.module.extruderPushEntities", c.extruder_push_entities)
+    set_bool("modularrouters.module.breakerHarvestLevelLimit", c.breaker_harvest_limit)
+    marrow.Save.cfg_set("modularrouters.module.dimensionBlacklist", std.text.join(c.dim_blacklist, ","))
+    set_i32("modularrouters.router.baseTickRate", c.base_tick_rate)
+    set_i32("modularrouters.router.ticksPerUpgrade", c.ticks_per_upgrade)
+    set_i32("modularrouters.router.hardMinTickRate", c.hard_min_tick_rate)
+    set_i32("modularrouters.router.ecoTimeout", c.eco_timeout)
+    set_i32("modularrouters.router.lowPowerTickRate", c.low_power_tick_rate)
+    set_i32("modularrouters.router.fluidBaseTransferRate", c.fluid_base_rate)
+    set_i32("modularrouters.router.fluidMaxTransferRate", c.fluid_max_rate)
+    set_i32("modularrouters.router.mBperFluidUpgrade", c.mb_per_fluid_upgrade)
+    set_i32("modularrouters.router.fePerEnergyUpgrade", c.fe_per_energy_upgrade)
+    set_i32("modularrouters.router.feXferPerEnergyUpgrade", c.fe_xfer_per_energy_upgrade)
+    set_bool("modularrouters.router.blockBreakXPDrops", c.block_break_xp_drops)
+    let mi: u64 = 0u64
+    while mi < 22u64 {
+        if module_from_u8(mi.to_u8()) is .Some(mk) {
+            if mk != .Creative {
+                set_i32("modularrouters.energy.${module_path(mk)}", c.energy_costs[mi])
+            }
+        }
+        mi += 1u64
+    }
+    set_i32("modularrouters.energy.activator_module_attack", c.activator_attack_cost)
+    let bv_pct: i32 = (c.bleep_volume * 100.0f32 + 0.5f32).to_i32()
+    let whole: i32 = bv_pct / 100i32
+    let frac: i32 = bv_pct % 100i32
+    let pad: str = if frac < 10i32 { "0" } else { "" }
+    marrow.Save.cfg_set("modularrouters.sound.bleepVolume", "${whole}.${pad}${frac}")
+}

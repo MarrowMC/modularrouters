@@ -1,0 +1,11 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": [
+    "modularrouters:bulk_item_filter",
+    "minecraft:repeater",
+    "minecraft:redstone_torch"
+  ],
+  "result": {
+    "id": "modularrouters:mod_filter"
+  }
+}
