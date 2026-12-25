@@ -4,7 +4,8 @@
 - **Pinned branch / version:** `MC26.4-master` (`mod_version = 26.4.1.1`, Minecraft `26.4.1`; latest release tag `v26.1.2.3`)
 - **Pinned commit SHA:** `39ff92201473afa3875cc26e205e892789c6430e` (2026-12-21)
 - **License:** MIT (`Copyright (c) 2016 Des Herriott`; see `LICENSE-UPSTREAM` and `THIRD_PARTY_NOTICES.md`)
-- **Target:** Standalone Marrow `v0.3.9` (`snap-40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.8"`), Blood `0.0.23`, unmodified vanilla Minecraft `26.4.1`
+- **Verified `v0.0.1` snapshot:** Standalone Marrow `v0.3.9` (`snap-40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
 - **Status:** `SHIPPED` (`v0.0.1`; `213 / 213` applicable rows `done`, `2` `n/a`, `0` `blocked`, `0` `todo`)
 
 Status values: `done` | `blocked:<gap>` | `n/a` (optional third-party mod integration only).
