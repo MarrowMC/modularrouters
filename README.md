@@ -6,7 +6,7 @@ An **unofficial, clean-room Marrow port** of [Modular Routers](https://github.co
 
 Not made by, endorsed by, or affiliated with Des Herriott (`desht`) or the upstream Modular Routers contributors. Credit and thanks to Des Herriott, Ridanisaurus (16x16 textures), Reitanna Seishin (CC0 `thud.ogg`), and all upstream contributors; see [`LICENSE-UPSTREAM`](LICENSE-UPSTREAM) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
-## Status: `v0.0.1` (100% Applicable Parity)
+## Status: `v0.0.2` (100% Applicable Parity)
 
 All **213 / 213** applicable [`PARITY.md`](PARITY.md) rows are `done` (`2` `n/a`: optional external Patchouli `guide_book` and zero upstream commands; `0` `blocked`, `0` `todo`). Built and verified against standalone Marrow `v0.3.9` (`snap-40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`), Blood `0.0.22`, and unmodified vanilla Minecraft `26.4.1`.
 
