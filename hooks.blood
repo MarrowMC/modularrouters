@@ -964,7 +964,13 @@ pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, ma
             let total: i64 = match inspect_item_fluid(ids, r.buffer) {
                 .Some(fi) => {
                     if req.slot_start == 0u32 {
-                        views.push(marrow.PortSlotView { resource_hash: fi.fluid_hash, amount: fi.amount, capacity: fi.capacity, meta_id: 0u32, flags: 0u32 })
+                        views.push(marrow.PortSlotView {
+                            resource_hash: fi.fluid_hash,
+                            amount: resource.mb_to_units_sat(fi.amount),
+                            capacity: resource.mb_to_units_sat(fi.capacity),
+                            meta_id: 0u32,
+                            flags: 0u32,
+                        })
                     }
                     1i64
                 },
@@ -975,18 +981,29 @@ pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, ma
             let _ = marrow.WorldWrite.port_io_reply(total, views.view_of())
             return
         } else if req.op == marrow.PORT_IO_OP_INSERT {
-            let moved: i64 = item_fluid_insert(ids, mut r.buffer, req.resource_hash, req.amount, req.simulate)
-            if moved > 0i64 && !req.simulate { r.rev += 1u64; sl[0u64].server.world.dirty = true; marrow.Save.mark_dirty() }
+            let req_mb: i64 = if req.amount <= 0i64 { 0i64 } else { resource.units_to_mb(req.amount) }
+            let moved_mb: i64 = if req_mb > 0i64 {
+                item_fluid_insert(ids, mut r.buffer, req.resource_hash, req_mb, req.simulate)
+            } else {
+                0i64
+            }
+            if moved_mb > 0i64 && !req.simulate { r.rev += 1u64; sl[0u64].server.world.dirty = true; marrow.Save.mark_dirty() }
             let _ = sl[0u64].server.world.routers.insert(pos, move r)
             marrow.state_release<std.Box<LiveState>>(move lease)
-            let _ = marrow.port_io_reply_amount(moved)
+            let _ = marrow.port_io_reply_amount(resource.mb_to_units_sat(moved_mb))
             return
         } else if req.op == marrow.PORT_IO_OP_EXTRACT {
-            let (_fh, moved): (u64, i64) = item_fluid_extract(ids, mut r.buffer, req.resource_hash, req.amount, req.simulate)
-            if moved > 0i64 && !req.simulate { r.rev += 1u64; sl[0u64].server.world.dirty = true; marrow.Save.mark_dirty() }
+            let req_mb: i64 = if req.amount <= 0i64 { 0i64 } else { resource.units_to_mb(req.amount) }
+            let moved_mb: i64 = if req_mb > 0i64 {
+                let (_fh, m): (u64, i64) = item_fluid_extract(ids, mut r.buffer, req.resource_hash, req_mb, req.simulate)
+                m
+            } else {
+                0i64
+            }
+            if moved_mb > 0i64 && !req.simulate { r.rev += 1u64; sl[0u64].server.world.dirty = true; marrow.Save.mark_dirty() }
             let _ = sl[0u64].server.world.routers.insert(pos, move r)
             marrow.state_release<std.Box<LiveState>>(move lease)
-            let _ = marrow.port_io_reply_amount(moved)
+            let _ = marrow.port_io_reply_amount(resource.mb_to_units_sat(moved_mb))
             return
         }
     } else if req.domain == marrow.PORT_DOMAIN_ENERGY {

@@ -1285,3 +1285,257 @@ test "parity_activator_vacuum_blast_camo_and_mimic" {
     }
     marrow.sim_close(move sim)
 }
+
+priv fn make_fluid_cell(item_hash: u64, fluid_hash: u64, amount_mb: i64, cap_mb: i64) -> SavedStack {
+    let s: SavedStack = SavedStack.plain(item_hash, 1i32)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64_le(fluid_hash)
+    wr_i64(mut b, amount_mb)
+    wr_i64(mut b, cap_mb)
+    s.mcp1 = mcp1_set_key(s.mcp1.view_of(), component.KEY_FLUID, .Some(b.view_of())) ?? Vec.new<u8>()
+    s
+}
+
+priv fn run_sim_port_io(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    req: marrow.PortIoRequest,
+) -> marrow.SimPortIoReply needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    marrow.sim_set_port_io_request(sim, .Some(req))
+    on_port_io()
+    let .Some(rep) = marrow.sim_take_port_io_reply(sim) else {
+        assert false
+        return marrow.SimPortIoReply { amount_or_total: -1i64, slots: Vec.new<marrow.PortSlotView>() }
+    }
+    rep
+}
+
+test "portbus_fluid_units_conservation_energy_hash_and_face_none" {
+    let sim = marrow.sim_new()
+    t_setup_sim(sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let ids: IdCache = IdCache.new()
+    let cfg: MrConfig = MrConfig.default()
+    let cell_id: u64 = id_hash_str("testmod:fluid_cell")
+    let water: u64 = ids.fluid_water
+    let u_mb: i64 = resource.FLUID_UNITS_PER_MB
+    let u_bkt: i64 = resource.FLUID_UNITS_PER_BUCKET
+    assert u_mb == 81i64 && u_bkt == 81_000i64
+    assert ids.energy_fe == marrow.channel_hash(component.KEY_ENERGY)
+    assert ids.energy_fe == marrow.channel_hash("marrow:energy")
+    assert ratio_pct_i64(resource.I64_MAX / 2i64, resource.I64_MAX) == 50i64
+    assert ratio_pct_i64(resource.I64_MAX - 1i64, resource.I64_MAX) == 99i64
+    assert ratio_pct_i64(resource.I64_MAX, resource.I64_MAX) == 100i64
+
+    provide { marrow.SimHost(sim) } {
+        // 1. router_register_ports advertises canonical 81 units/mB capacity (1,000,000 mB = 81,000,000).
+        let rp: DimPos = dpos(0i32, 2i32, 64i32, 2i32)
+        router_register_ports(rp)
+        let reg_cap: i64 = std.sync.Shared.with_mutex<marrow.SimState, i64>(sim, |mut st: marrow.SimState| {
+            let k: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 2i32, 64i32, 2i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+            match marrow.SimPortBus.get(st.port_bus, k) {
+                .Some(v) => v.capacity,
+                .None => -1i64,
+            }
+        })
+        assert reg_cap == 81_000_000i64
+
+        // 2. on_port_io: FLUID QUERY / INSERT / EXTRACT in canonical 81 units/mB + ENERGY QUERY hash.
+        on_init()
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            let r0: RouterNode = RouterNode.new(rp, DIR_NORTH)
+            r0.buffer = SavedStack.plain(ids.water_bucket, 1i32)
+            r0.upgrades[0u64] = SavedStack.plain(ids.upgrades[upgrade_to_u8(.Energy).to_u64()], 1i32)
+            let _ = router_compile(mut r0, ids, cfg, 0u64)
+            r0.energy = 1_234i64
+            let _ = sl[0u64].server.world.routers.insert(rp, move r0)
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        } else {
+            assert false
+        }
+
+        let rq: marrow.PortIoRequest = marrow.port_io_request_empty()
+        rq.dim = 0i32; rq.x = 2i32; rq.y = 64i32; rq.z = 2i32
+        rq.domain = marrow.PORT_DOMAIN_FLUID
+        rq.op = marrow.PORT_IO_OP_QUERY
+        rq.slot_start = 0u32
+        rq.amount = 16i64
+        let q1: marrow.SimPortIoReply = run_sim_port_io(sim, rq)
+        assert q1.amount_or_total == 1i64 && q1.slots.len() == 1u64
+        assert q1.slots[0u64].resource_hash == water
+        assert q1.slots[0u64].amount == u_bkt && q1.slots[0u64].capacity == u_bkt
+
+        // Bucket extract: < 81,000 moves 0; 81,050 moves exactly 81,000 and leaves empty bucket.
+        rq.op = marrow.PORT_IO_OP_EXTRACT; rq.resource_hash = water; rq.amount = u_bkt - 1i64
+        assert run_sim_port_io(sim, rq).amount_or_total == 0i64
+        rq.amount = u_bkt + 50i64
+        assert run_sim_port_io(sim, rq).amount_or_total == u_bkt
+
+        // Bucket insert: < 81,000 moves 0; 81,050 moves exactly 81,000 and restores water bucket.
+        rq.op = marrow.PORT_IO_OP_INSERT; rq.amount = u_bkt - 1i64
+        assert run_sim_port_io(sim, rq).amount_or_total == 0i64
+        rq.amount = u_bkt + 50i64
+        assert run_sim_port_io(sim, rq).amount_or_total == u_bkt
+
+        // Energy QUERY returns canonical marrow:energy hash.
+        rq.domain = marrow.PORT_DOMAIN_ENERGY; rq.op = marrow.PORT_IO_OP_QUERY; rq.amount = 4i64
+        let eq: marrow.SimPortIoReply = run_sim_port_io(sim, rq)
+        assert eq.amount_or_total == 1i64 && eq.slots.len() == 1u64
+        assert eq.slots[0u64].resource_hash == marrow.channel_hash("marrow:energy")
+        assert eq.slots[0u64].amount == 1_234i64
+
+        // marrow:fluid container: fractional < 81 droplets conserved, negative rejected, I64_MAX saturates.
+        if marrow.state_try_claim<std.Box<LiveState>>() is .Ready { lease } {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            if sl[0u64].server.world.routers.remove(rp) is .Some(r1) {
+                r1.buffer = make_fluid_cell(cell_id, 0u64, 0i64, resource.I64_MAX)
+                let _ = sl[0u64].server.world.routers.insert(rp, move r1)
+            }
+            marrow.state_release<std.Box<LiveState>>(move lease)
+        }
+        rq.domain = marrow.PORT_DOMAIN_FLUID; rq.op = marrow.PORT_IO_OP_QUERY; rq.amount = 4i64
+        let q_big: marrow.SimPortIoReply = run_sim_port_io(sim, rq)
+        assert q_big.slots[0u64].amount == 0i64 && q_big.slots[0u64].capacity == resource.I64_MAX
+
+        rq.op = marrow.PORT_IO_OP_INSERT; rq.resource_hash = water
+        rq.amount = -5i64
+        assert run_sim_port_io(sim, rq).amount_or_total == 0i64
+        rq.amount = 80i64
+        assert run_sim_port_io(sim, rq).amount_or_total == 0i64
+        rq.amount = 100i64
+        assert run_sim_port_io(sim, rq).amount_or_total == 81i64
+        rq.amount = resource.I64_MAX; rq.simulate = true
+        let max_whole: i64 = (resource.I64_MAX / 81i64) * 81i64
+        assert run_sim_port_io(sim, rq).amount_or_total == max_whole
+        rq.simulate = false
+
+        rq.op = marrow.PORT_IO_OP_EXTRACT
+        rq.amount = 80i64
+        assert run_sim_port_io(sim, rq).amount_or_total == 0i64
+        rq.amount = 100i64
+        assert run_sim_port_io(sim, rq).amount_or_total == 81i64
+        on_shutdown()
+
+        // 3. Fluid Mk1 against a static PortBus tank registered on FACE_NONE (verifies FACE_NONE fallback + < 81 conservation).
+        let w: MrWorld = MrWorld.new()
+        let rc: RegistryCache = RegistryCache.new()
+        rc.items_loaded = true
+        let rng: u64 = 77u64
+        let beams: Vec<BeamEvent> = Vec.new<BeamEvent>()
+        let mimics: Vec<MimicEntry> = Vec.new<MimicEntry>()
+        let src: RouterNode = RouterNode.new(dpos(0i32, 5i32, 64i32, 5i32), DIR_NORTH)
+        // Tank directly above at (5, 65, 5), registered on FACE_NONE only.
+        assert marrow.WorldWrite.port_register(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 100i64)
+        assert marrow.WorldWrite.port_insert(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 100i64, false) == 100i64
+
+        let fm: ModuleData = ModuleData.default()
+        fm.params.facing = .Up
+        fm.params.fluid_dir = .ToRouter
+        src.modules[0u64] = make_mod_stack(ids, .Fluid1, fm)
+        src.buffer = make_fluid_cell(cell_id, 0u64, 0i64, 10i64)
+        let _ = router_compile(mut src, ids, cfg, 0u64)
+        src.fluid_rem_in = 1000i32; src.fluid_rem_out = 1000i32
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        // 100 droplets -> 1 mB (81 droplets) pulled, exact 19 droplets remain in tank.
+        assert inspect_item_fluid(ids, src.buffer) == .Some(ItemFluidInfo { fluid_hash: water, amount: 1i64, capacity: 10i64, is_bucket: false })
+        let qbuf: [marrow.PortSlotView; 1] = [marrow.port_slot_view_empty()]
+        assert marrow.WorldRead.port_slots_query(0i32, 5i32, 65i32, 5i32, DIR_DOWN, marrow.PORT_DOMAIN_FLUID, 0u32, mut qbuf) == 1u32
+        assert qbuf[0u64].amount == 19i64
+        // Second pull cannot take the remaining 19 droplets.
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert marrow.WorldRead.port_slots_query(0i32, 5i32, 65i32, 5i32, DIR_DOWN, marrow.PORT_DOMAIN_FLUID, 0u32, mut qbuf) == 1u32
+        assert qbuf[0u64].amount == 19i64
+
+        // Push from 10 mB cell into empty 100-droplet tank: inserts 81 (1 mB), leaves 19 free and 9 mB in cell.
+        let _ = marrow.WorldWrite.port_extract(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 19i64, false)
+        fm.params.fluid_dir = .FromRouter
+        src.modules[0u64] = make_mod_stack(ids, .Fluid1, fm)
+        src.buffer = make_fluid_cell(cell_id, water, 10i64, 10i64)
+        src.fluid_rem_out = 1000i32
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert inspect_item_fluid(ids, src.buffer) == .Some(ItemFluidInfo { fluid_hash: water, amount: 9i64, capacity: 10i64, is_bucket: false })
+        let _ = marrow.WorldRead.port_slots_query(0i32, 5i32, 65i32, 5i32, DIR_DOWN, marrow.PORT_DOMAIN_FLUID, 0u32, mut qbuf)
+        assert qbuf[0u64].amount == 81i64
+        // Second push into 19 droplets of free space moves nothing.
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert inspect_item_fluid(ids, src.buffer) == .Some(ItemFluidInfo { fluid_hash: water, amount: 9i64, capacity: 10i64, is_bucket: false })
+        let _ = marrow.WorldRead.port_slots_query(0i32, 5i32, 65i32, 5i32, DIR_DOWN, marrow.PORT_DOMAIN_FLUID, 0u32, mut qbuf)
+        assert qbuf[0u64].amount == 81i64
+
+        // Bucket pull/push against 81,019-droplet tank (and 80,999 refusal).
+        let _ = marrow.WorldWrite.port_unregister(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+        assert marrow.WorldWrite.port_register(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, u_bkt + 19i64)
+        assert marrow.WorldWrite.port_insert(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, u_bkt - 1i64, false) == u_bkt - 1i64
+        fm.params.fluid_dir = .ToRouter
+        src.modules[0u64] = make_mod_stack(ids, .Fluid1, fm)
+        src.buffer = SavedStack.plain(ids.bucket, 1i32)
+        src.fluid_rem_in = 1000i32
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.item_hash == ids.bucket
+        assert marrow.WorldWrite.port_insert(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 20i64, false) == 20i64
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.item_hash == ids.water_bucket
+        let _ = marrow.WorldRead.port_slots_query(0i32, 5i32, 65i32, 5i32, DIR_DOWN, marrow.PORT_DOMAIN_FLUID, 0u32, mut qbuf)
+        assert qbuf[0u64].amount == 19i64
+
+        // Push water bucket: 19 already in tank (cap 81,019 -> 81,000 free) succeeds; 20 in tank (80,999 free) refuses.
+        assert marrow.WorldWrite.port_insert(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 1i64, false) == 1i64
+        fm.params.fluid_dir = .FromRouter
+        src.modules[0u64] = make_mod_stack(ids, .Fluid1, fm)
+        src.fluid_rem_out = 1000i32
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.item_hash == ids.water_bucket
+        assert marrow.WorldWrite.port_extract(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 1i64, false) == 1i64
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert src.buffer.item_hash == ids.bucket
+        let _ = marrow.WorldRead.port_slots_query(0i32, 5i32, 65i32, 5i32, DIR_DOWN, marrow.PORT_DOMAIN_FLUID, 0u32, mut qbuf)
+        assert qbuf[0u64].amount == u_bkt + 19i64
+
+        // Absolute mB regulator compares against units_to_mb(amount), not raw droplets.
+        let _ = marrow.WorldWrite.port_extract(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, u_bkt + 19i64, false)
+        assert marrow.WorldWrite.port_insert(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, 500i64 * u_mb, false) == 500i64 * u_mb
+        fm.params.fluid_dir = .ToRouter
+        fm.params.fluid_reg_abs = true
+        fm.params.regulator = 500i32
+        fm.augments[0u64] = SavedStack.plain(ids.augments[augment_to_u8(.Regulator).to_u64()], 1i32)
+        src.modules[0u64] = make_mod_stack(ids, .Fluid1, fm)
+        src.buffer = make_fluid_cell(cell_id, 0u64, 0i64, 1000i64)
+        src.fluid_rem_in = 1000i32
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert inspect_item_fluid(ids, src.buffer) == .Some(ItemFluidInfo { fluid_hash: 0u64, amount: 0i64, capacity: 1000i64, is_bucket: false })
+        assert marrow.WorldWrite.port_insert(0i32, 5i32, 65i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, water, 0u32, u_mb, false) == u_mb
+        execute_router_modules(mut w, mut rc, ids, cfg, mut rng, mut src, false, mut beams, mut mimics)
+        assert inspect_item_fluid(ids, src.buffer) == .Some(ItemFluidInfo { fluid_hash: water, amount: 501i64, capacity: 1000i64, is_bucket: false })
+
+        // 4. port_slots_query falls back to FACE_NONE when unsided, and respects an explicit 0-slot sided endpoint.
+        let ip: DimPos = dpos(0i32, 7i32, 64i32, 7i32)
+        let iron: u64 = id_hash_str("minecraft:iron_ingot")
+        assert marrow.WorldWrite.port_register(0i32, 7i32, 64i32, 7i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+        assert marrow.WorldWrite.port_insert(0i32, 7i32, 64i32, 7i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, iron, 0u32, 12i64, false) == 12i64
+        let snap_unsided: Vec<SavedStack> = snapshot_target_items(w, src.pos, ip, DIR_NORTH, 8u32)
+        assert snap_unsided.len() == 1u64 && snap_unsided[0u64].item_hash == iron && snap_unsided[0u64].count == 12i32
+        assert marrow.WorldWrite.port_register(0i32, 7i32, 64i32, 7i32, DIR_NORTH, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_NONE, 0i64)
+        assert marrow.WorldWrite.port_set_flags(0i32, 7i32, 64i32, 7i32, DIR_NORTH, marrow.PORT_DOMAIN_ITEM, marrow.PORT_FLAG_DYNAMIC)
+        let no_slots: [marrow.PortSlotView; 0] = []
+        marrow.sim_set_dynamic_port_slots(sim, 0i32, 7i32, 64i32, 7i32, DIR_NORTH, marrow.PORT_DOMAIN_ITEM, no_slots)
+        let snap_blocked: Vec<SavedStack> = snapshot_target_items(w, src.pos, ip, DIR_NORTH, 8u32)
+        assert snap_blocked.is_empty()
+
+        // 5. Energy push/pull adopts a non-empty neighbor's non-zero resource_hash, and uses marrow:energy when empty.
+        let ep_custom: DimPos = dpos(0i32, 6i32, 64i32, 5i32)
+        let legacy_fe: u64 = marrow.channel_hash("marrow:fe")
+        assert marrow.WorldWrite.port_register(0i32, 6i32, 64i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, 10_000i64)
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 5i32, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, legacy_fe, 0u32, 400i64, false) == 400i64
+        assert target_energy_insert(mut w, ids, src.pos, ep_custom, DIR_WEST, 250i64) == 250i64
+        assert target_energy_extract(mut w, ids, src.pos, ep_custom, DIR_WEST, 300i64) == 300i64
+        let _ = marrow.WorldRead.port_slots_query(0i32, 6i32, 64i32, 5i32, DIR_WEST, marrow.PORT_DOMAIN_ENERGY, 0u32, mut qbuf)
+        assert qbuf[0u64].resource_hash == legacy_fe && qbuf[0u64].amount == 350i64
+
+        let ep_empty: DimPos = dpos(0i32, 6i32, 64i32, 6i32)
+        assert marrow.WorldWrite.port_register(0i32, 6i32, 64i32, 6i32, DIR_WEST, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, 10_000i64)
+        assert target_energy_insert(mut w, ids, src.pos, ep_empty, DIR_WEST, 500i64) == 500i64
+        let _ = marrow.WorldRead.port_slots_query(0i32, 6i32, 64i32, 6i32, DIR_WEST, marrow.PORT_DOMAIN_ENERGY, 0u32, mut qbuf)
+        assert qbuf[0u64].resource_hash == marrow.channel_hash("marrow:energy") && qbuf[0u64].amount == 500i64
+    }
+    marrow.sim_close(move sim)
+}

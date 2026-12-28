@@ -1351,7 +1351,7 @@ pub struct IdCache {
     pub rec_extruder1: u64
     /// `modularrouters:reset_module`.
     pub rec_reset: u64
-    /// Canonical `marrow:fe` energy resource hash (`0` also accepted for `PORT_DOMAIN_ENERGY`).
+    /// Canonical `marrow:energy` (`component.KEY_ENERGY`) resource hash for `PORT_DOMAIN_ENERGY`.
     pub energy_fe: u64
     /// Component key hashes.
     pub comp_module: u64
@@ -1437,7 +1437,7 @@ pub fn IdCache.new() -> IdCache {
         rec_breaker: mr_hash("breaker_module"),
         rec_extruder1: mr_hash("extruder_module_1"),
         rec_reset: mr_hash("reset_module"),
-        energy_fe: id_hash_str("marrow:energy"),
+        energy_fe: marrow.channel_hash(component.KEY_ENERGY),
         comp_module: id_hash_str(COMP_KEY_MODULE),
         comp_filter: id_hash_str(COMP_KEY_FILTER),
         comp_upgrade: id_hash_str(COMP_KEY_UPGRADE),
