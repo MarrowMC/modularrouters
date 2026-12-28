@@ -119,7 +119,7 @@ pub fn router_register_ports(pos: DimPos) needs { marrow.WorldWrite } {
     if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64) {
         let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_FLAG_DYNAMIC)
     }
-    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 1_000_000i64) {
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, resource.mb_to_units_sat(1_000_000i64)) {
         let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_FLAG_DYNAMIC)
     }
     if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, prim.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, 1_000_000_000i64) {
@@ -630,6 +630,17 @@ priv fn target_item_pull_into_router(
     if pulled_total > 0i32 { pulled_proto.with_count(pulled_total) } else { SavedStack.empty() }
 }
 
+/// Adopts a non-empty or filtered energy neighbor's non-zero `resource_hash`, defaulting to `ids.energy_fe`.
+priv fn resolve_energy_hash(ids: IdCache, pos: DimPos, face: u8) -> u64 needs { marrow.WorldRead } {
+    let buf: [marrow.PortSlotView; 1] = [marrow.PortSlotView { resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32 }]
+    if marrow.WorldRead.port_slots_query(pos.dim, pos.x, pos.y, pos.z, face, marrow.PORT_DOMAIN_ENERGY, 0u32, mut buf) > 0u32 {
+        if buf[0u64].resource_hash != 0u64 {
+            return buf[0u64].resource_hash
+        }
+    }
+    ids.energy_fe
+}
+
 /// Inserts up to `amount` FE into `(pos, face)`. Returns exact FE moved.
 priv fn target_energy_insert(mut w: MrWorld, ids: IdCache, self_pos: DimPos, pos: DimPos, face: u8, amount: i64) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
     if pos == self_pos || amount <= 0i64 || !is_pos_loaded(pos) { return 0i64 }
@@ -639,9 +650,10 @@ priv fn target_energy_insert(mut w: MrWorld, ids: IdCache, self_pos: DimPos, pos
         let _ = w.routers.insert(pos, move other)
         return moved
     }
-    let m: i64 = port_insert_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, ids.energy_fe, 0u32, amount, false)
-    if m > 0i64 { return m }
-    port_insert_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, 0u64, 0u32, amount, false)
+    let rh: u64 = resolve_energy_hash(ids, pos, face)
+    let m: i64 = port_insert_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, rh, 0u32, amount, false)
+    if m > 0i64 || rh == ids.energy_fe { return m }
+    port_insert_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, ids.energy_fe, 0u32, amount, false)
 }
 
 /// Extracts up to `amount` FE from `(pos, face)`. Returns exact FE moved.
@@ -653,9 +665,10 @@ priv fn target_energy_extract(mut w: MrWorld, ids: IdCache, self_pos: DimPos, po
         let _ = w.routers.insert(pos, move other)
         return moved
     }
-    let m: i64 = port_extract_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, ids.energy_fe, 0u32, amount, false)
-    if m > 0i64 { return m }
-    port_extract_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, 0u64, 0u32, amount, false)
+    let rh: u64 = resolve_energy_hash(ids, pos, face)
+    let m: i64 = port_extract_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, rh, 0u32, amount, false)
+    if m > 0i64 || rh == ids.energy_fe { return m }
+    port_extract_fb(pos, face, marrow.PORT_DOMAIN_ENERGY, ids.energy_fe, 0u32, amount, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,6 +1311,19 @@ pub fn expand_ex2_template(md: ModuleData, range: i32) -> Vec<u64> {
     out
 }
 
+/// Computes `floor(amt * 100 / cap)` clamped to `0..=100` without `i64` overflow.
+@budget(max_heap_allocs: 0)
+priv fn ratio_pct_i64(amt: i64, cap: i64) -> i64 {
+    if amt <= 0i64 || cap <= 0i64 { return 0i64 }
+    if amt >= cap { return 100i64 }
+    if amt <= resource.I64_MAX / 100i64 {
+        (amt * 100i64) / cap
+    } else {
+        let p: i64 = amt / (cap / 100i64)
+        if p > 99i64 { 99i64 } else { p }
+    }
+}
+
 priv fn exec_fluid_module(
     mut w: MrWorld,
     mut rc: RegistryCache,
@@ -1347,16 +1373,25 @@ priv fn exec_fluid_module(
         return did
     }
 
-    // 2. Cross-mod PortBus fluid endpoint.
+    // 2. Cross-mod PortBus fluid endpoint (canonical 81 units/mB, 81,000 units/bucket).
+    //    `port_slots_query` falls back to `prim.FACE_NONE` inside the SDK/runtime when no sided endpoint exists.
     let pbuf: [marrow.PortSlotView; 16] = [marrow.PortSlotView { resource_hash: 0u64, amount: 0i64, capacity: 0i64, meta_id: 0u32, flags: 0u32 }; 16]
     let ptotal: u32 = marrow.WorldRead.port_slots_query(tgt.pos.dim, tgt.pos.x, tgt.pos.y, tgt.pos.z, tgt.face, marrow.PORT_DOMAIN_FLUID, 0u32, mut pbuf)
     if ptotal > 0u32 {
         let lim: u64 = if ptotal > 16u32 { 16u64 } else { ptotal.to_u64() }
-        let tot_amt: i64 = 0i64
-        let tot_cap: i64 = 0i64
+        let tot_amt_u: i64 = 0i64
+        let tot_cap_u: i64 = 0i64
         let i: u64 = 0u64
-        while i < lim { tot_amt += pbuf[i].amount; tot_cap += pbuf[i].capacity; i += 1u64 }
-        let lvl: i64 = if md.params.fluid_reg_abs { tot_amt } else if tot_cap > 0i64 { (tot_amt * 100i64) / tot_cap } else { 0i64 }
+        while i < lim {
+            if pbuf[i].amount > 0i64 { tot_amt_u = resource.sat_add_i64(tot_amt_u, pbuf[i].amount) }
+            if pbuf[i].capacity > 0i64 { tot_cap_u = resource.sat_add_i64(tot_cap_u, pbuf[i].capacity) }
+            i += 1u64
+        }
+        let lvl: i64 = if md.params.fluid_reg_abs {
+            resource.units_to_mb(tot_amt_u)
+        } else {
+            ratio_pct_i64(tot_amt_u, tot_cap_u)
+        }
         let allow_rem: i32 = if dir == .ToRouter { r.fluid_rem_in } else { r.fluid_rem_out }
         let budget: i64 = (if max_xf < allow_rem { max_xf } else { allow_rem }).to_i64()
         if budget <= 0i64 { return false }
@@ -1365,19 +1400,27 @@ priv fn exec_fluid_module(
             let j: u64 = 0u64
             while j < lim {
                 let fh: u64 = pbuf[j].resource_hash
-                if fh != 0u64 && pbuf[j].amount > 0i64 && filter_test_fluid(mut rc, ids, md, fh) {
-                    let can_in: i64 = item_fluid_insert(ids, mut r.buffer, fh, budget, true)
-                    if can_in > 0i64 {
-                        let ex: i64 = port_extract_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, can_in, false)
-                        if ex > 0i64 {
-                            let ins: i64 = item_fluid_insert(ids, mut r.buffer, fh, ex, false)
-                            if ins < ex {
-                                let _ = port_insert_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, ex - ins, false)
-                            }
-                            if ins > 0i64 {
-                                r.fluid_rem_in = clamp_i32(r.fluid_rem_in - ins.to_i32(), 0i32, 10_000_000i32)
-                                r.rev += 1u64
-                                return true
+                if fh != 0u64 && pbuf[j].amount >= resource.FLUID_UNITS_PER_MB && filter_test_fluid(mut rc, ids, md, fh) {
+                    let can_in_mb: i64 = item_fluid_insert(ids, mut r.buffer, fh, budget, true)
+                    if can_in_mb > 0i64 {
+                        // Simulate first and clamp to whole mB so fractional (< 81) droplets stay in the neighbor.
+                        let sim_ex_u: i64 = port_extract_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, resource.mb_to_units_sat(can_in_mb), true)
+                        let avail_mb: i64 = if sim_ex_u > 0i64 { resource.units_to_mb(sim_ex_u) } else { 0i64 }
+                        let fit_mb: i64 = if avail_mb > 0i64 { item_fluid_insert(ids, mut r.buffer, fh, avail_mb, true) } else { 0i64 }
+                        if fit_mb > 0i64 {
+                            let ex_u: i64 = port_extract_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, resource.mb_to_units_sat(fit_mb), false)
+                            if ex_u > 0i64 {
+                                let ex_mb: i64 = resource.units_to_mb(ex_u)
+                                let ins_mb: i64 = if ex_mb > 0i64 { item_fluid_insert(ids, mut r.buffer, fh, ex_mb, false) } else { 0i64 }
+                                let used_u: i64 = resource.mb_to_units_sat(ins_mb)
+                                if used_u < ex_u {
+                                    let _ = port_insert_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, ex_u - used_u, false)
+                                }
+                                if ins_mb > 0i64 {
+                                    r.fluid_rem_in = clamp_i32(r.fluid_rem_in - ins_mb.to_i32(), 0i32, 10_000_000i32)
+                                    r.rev += 1u64
+                                    return true
+                                }
                             }
                         }
                     }
@@ -1387,19 +1430,31 @@ priv fn exec_fluid_module(
             return false
         } else {
             if reg > 0i32 && lvl >= reg.to_i64() { return false }
-            let (fh, can_ex): (u64, i64) = item_fluid_extract(ids, mut r.buffer, 0u64, budget, true)
-            if can_ex <= 0i64 || !filter_test_fluid(mut rc, ids, md, fh) { return false }
+            let (fh, can_ex_mb): (u64, i64) = item_fluid_extract(ids, mut r.buffer, 0u64, budget, true)
+            if can_ex_mb <= 0i64 || !filter_test_fluid(mut rc, ids, md, fh) { return false }
             let is_bkt: bool = match inspect_item_fluid(ids, r.buffer) { .Some(fi) => fi.is_bucket, .None => false }
-            if is_bkt {
-                let sim_in: i64 = port_insert_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, BUCKET_VOLUME, true)
-                if sim_in < BUCKET_VOLUME { return false }
-            }
-            let ins: i64 = port_insert_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, can_ex, false)
-            if ins > 0i64 {
-                let _ = item_fluid_extract(ids, mut r.buffer, fh, ins, false)
-                r.fluid_rem_out = clamp_i32(r.fluid_rem_out - ins.to_i32(), 0i32, 10_000_000i32)
-                r.rev += 1u64
-                return true
+            // Simulate first and clamp to whole mB so fractional (< 81) free space never voids or dupes fluid.
+            let sim_in_u: i64 = port_insert_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, resource.mb_to_units_sat(can_ex_mb), true)
+            let fit_mb: i64 = if sim_in_u > 0i64 { resource.units_to_mb(sim_in_u) } else { 0i64 }
+            if fit_mb <= 0i64 || (is_bkt && fit_mb < BUCKET_VOLUME) { return false }
+            let send_mb: i64 = if is_bkt { BUCKET_VOLUME } else if fit_mb < can_ex_mb { fit_mb } else { can_ex_mb }
+            let ins_u: i64 = port_insert_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, resource.mb_to_units_sat(send_mb), false)
+            if ins_u > 0i64 {
+                let ins_mb: i64 = resource.units_to_mb(ins_u)
+                let (_efh, taken_mb): (u64, i64) = if ins_mb > 0i64 {
+                    item_fluid_extract(ids, mut r.buffer, fh, ins_mb, false)
+                } else {
+                    (0u64, 0i64)
+                }
+                let used_u: i64 = resource.mb_to_units_sat(taken_mb)
+                if used_u < ins_u {
+                    let _ = port_extract_fb(tgt.pos, tgt.face, marrow.PORT_DOMAIN_FLUID, fh, 0u32, ins_u - used_u, false)
+                }
+                if taken_mb > 0i64 {
+                    r.fluid_rem_out = clamp_i32(r.fluid_rem_out - taken_mb.to_i32(), 0i32, 10_000_000i32)
+                    r.rev += 1u64
+                    return true
+                }
             }
             return false
         }
